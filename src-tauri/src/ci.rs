@@ -134,6 +134,9 @@ pub fn dispatch(
         detail: None,
         remote_run_id: None,
         remote_run: None,
+        promote: false,
+        staging: None,
+        production: None,
     };
     submit(store, release_id, pending, || client.send(&request, token))
 }

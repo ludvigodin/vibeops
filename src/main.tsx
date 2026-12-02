@@ -1,18 +1,22 @@
+import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { relaunch } from '@tauri-apps/plugin-process';
+import { check, type Update } from '@tauri-apps/plugin-updater';
 import { Activity, Bot, ChevronRight, ChevronsUpDown, FlaskConical, FolderOpen, Layers3, LayoutDashboard, ListTodo, Plug2, Plus, Rocket } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource/outfit/latin-500.css';
 import '@fontsource/outfit/latin-600.css';
 import '@fontsource/outfit/latin-700.css';
-import { api, type Run, type RunChange, type Snapshot, type Workspace } from './api';
+import { api, type Run, type RunChange, type Snapshot, type Task, type Workspace } from './api';
 import { Empty, ErrorBox, Field, Header, Modal, useAction } from './ui';
 import { Dashboard, type Page } from './views/Dashboard';
 import { Projects } from './views/Projects';
 import { Plans } from './views/Plans';
-import { Agents, RunDetail, Tests } from './views/Runs';
+import { Agents, GlobalAgents, RunDetail, Tests } from './views/Runs';
 import { Integrations, Releases } from './views/Releases';
+import logoMark from './assets/logo-mark.png';
 import './style.css';
 
 const pages = [
@@ -25,17 +29,54 @@ const pages = [
   { id: 'integrations', name: 'Integrations', icon: Plug2 },
 ] as const;
 
+function useAppUpdate(enabled: boolean) {
+  const [version, setVersion] = useState('0.1.0');
+  const [available, setAvailable] = useState<Update | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [label, setLabel] = useState('Downloading…');
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    getVersion().then(value => { if (active) setVersion(value); }).catch(() => undefined);
+    check().then(update => { if (active) setAvailable(update); }).catch(() => undefined);
+    return () => { active = false; };
+  }, [enabled]);
+
+  async function install() {
+    if (!available || busy) return;
+    setBusy(true);
+    setError('');
+    setLabel('Downloading…');
+    try {
+      await available.downloadAndInstall(event => {
+        if (event.event === 'Finished') setLabel('Installing…');
+      });
+      setLabel('Restarting…');
+      await relaunch();
+    } catch (cause) {
+      setBusy(false);
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  }
+
+  return { version, available, busy, label, error, install };
+}
+
 function App() {
   const [data, setData] = useState<Snapshot>();
   const [workspaceId, setWorkspaceId] = useState(() => localStorage.getItem('vibeops.workspace') ?? '');
   const [page, setPage] = useState<Page>('overview');
   const [activeRun, setActiveRun] = useState<Run>();
+  const [linkedTask, setLinkedTask] = useState<Task>();
   const [checkout, setCheckout] = useState<{ folderId: string; worktreeId: string }>();
   const [makingWorkspace, setMakingWorkspace] = useState(false);
   const [error, setError] = useState('');
   const [eventError, setEventError] = useState('');
   const sequence = useRef(0);
   const desktop = isTauri();
+  const appUpdate = useAppUpdate(desktop && import.meta.env.PROD);
   const workspace = data?.workspaces.find(item => item.id === workspaceId);
   const currentId = workspace?.id ?? '';
   const main = useRef<HTMLElement>(null);
@@ -74,11 +115,11 @@ function App() {
     return () => { active = false; clearTimeout(timer); unlisten?.(); };
   }, [desktop, refresh]);
 
-  function navigate(next: Page) { setPage(next); setActiveRun(undefined); setCheckout(undefined); main.current?.scrollTo(0, 0); }
+  function navigate(next: Page) { setPage(next); setActiveRun(undefined); setCheckout(undefined); setLinkedTask(undefined); main.current?.scrollTo(0, 0); }
   function selectWorkspace(id: string) { setWorkspaceId(id); localStorage.setItem('vibeops.workspace', id); navigate('overview'); }
   function openRun(run: Run) {
     setWorkspaceId(run.workspaceId); localStorage.setItem('vibeops.workspace', run.workspaceId);
-    setPage(run.kind === 'agent' ? 'agents' : 'tests'); setActiveRun(run); main.current?.scrollTo(0, 0);
+    navigate(run.kind === 'agent' ? 'agents' : 'tests'); setActiveRun(run);
   }
 
   const newWorkspace = () => setMakingWorkspace(true);
@@ -94,6 +135,8 @@ function App() {
       action={error && <button type="button" className="button secondary" onClick={() => void refresh().catch(() => undefined)}>Retry</button>} /></section>;
   } else if (page === 'overview') {
     content = <Dashboard data={data} workspace={workspace} openWorkspace={selectWorkspace} navigate={navigate} newWorkspace={newWorkspace} openRun={openRun} />;
+  } else if (!workspace && page === 'agents') {
+    content = <GlobalAgents workspaces={data.workspaces} runs={data.runs} openRun={openRun} />;
   } else if (!workspace) {
     content = <><Header title={pages.find(item => item.id === page)?.name ?? ''} description="Choose a workspace to open this module." />
       <section className="panel"><Empty icon={Layers3} title="Select a workspace"
@@ -115,9 +158,10 @@ function App() {
     else {
       switch (page) {
         case 'projects': content = <Projects workspaceId={currentId} projects={projects} folders={folders} worktrees={worktrees} checkout={checkout} refresh={refresh} />; break;
-        case 'plans': content = <Plans workspaceId={currentId} plans={plans} tasks={tasks} refresh={refresh} />; break;
+        case 'plans': content = <Plans workspaceId={currentId} plans={plans} tasks={tasks} folders={folders} refresh={refresh}
+          openTask={task => { navigate('agents'); setLinkedTask(task); }} />; break;
         case 'agents': content = <Agents workspaceId={currentId} folders={folders} plans={plans} tasks={tasks}
-          runs={runs.filter(run => run.kind === 'agent')} refresh={refresh} openRun={openRun} />; break;
+          runs={runs.filter(run => run.kind === 'agent')} initialTask={linkedTask} refresh={refresh} openRun={openRun} />; break;
         case 'tests': content = <Tests workspaceId={currentId} folders={folders} profiles={profiles} worktrees={worktrees}
           runs={runs.filter(run => run.kind === 'test')} refresh={refresh} openRun={openRun} />; break;
         case 'releases': content = <Releases workspaceId={currentId} folders={folders} releases={scoped(data.releases)} tests={runs.filter(run => run.kind === 'test')} refresh={refresh} />; break;
@@ -128,7 +172,7 @@ function App() {
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <div className="brand"><span className="brand-mark" aria-hidden="true" /><strong>VibeOps</strong></div>
+      <div className="brand"><img className="brand-mark" src={logoMark} alt="" aria-hidden="true" /><strong>VibeOps</strong></div>
       <div className="workspace-switch">
         <label className="nav-caption" htmlFor="workspace">Workspace</label>
         <div className="selector">
@@ -160,7 +204,11 @@ function App() {
           <button type="button" className={page === 'integrations' ? 'selected' : ''} aria-current={page === 'integrations' ? 'page' : undefined}
             onClick={() => navigate('integrations')}><Plug2 size={18} />Integrations</button>
         </nav>
-        <div className="local-indicator"><i />Local mode<span>v0.1.0</span></div>
+        <div className="local-indicator"><i />Local mode<span>v{appUpdate.version}</span></div>
+        {appUpdate.available && <button type="button" className="update-button" onClick={() => void appUpdate.install()} disabled={appUpdate.busy}>
+          {appUpdate.busy ? appUpdate.label : `Update to ${appUpdate.available.version}`}
+        </button>}
+        {appUpdate.error && <p className="update-error" role="alert">{appUpdate.error}</p>}
       </div>
     </aside>
     <div className="app-main">

@@ -19,6 +19,8 @@ use tauri::{Emitter, Manager, RunEvent};
 fn main() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let data = app.path().app_local_data_dir()?;
             let state = AppState::open(data)?;
@@ -44,6 +46,12 @@ fn main() {
             commands::git_fetch,
             commands::git_merge_preview,
             commands::create_worktree,
+            commands::remove_worktree,
+            commands::git_history,
+            commands::git_switch_branch,
+            commands::git_pull,
+            commands::git_review_push,
+            commands::git_push,
             commands::save_plan,
             commands::save_task,
             commands::agent_capabilities,

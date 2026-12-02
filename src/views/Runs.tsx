@@ -1,15 +1,40 @@
 import { listen } from '@tauri-apps/api/event';
 import { Activity as ActivityIcon, ArrowLeft, Bot, ChevronRight, CircleStop, FlaskConical, Play, Plus, RefreshCw, Terminal } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { api, type Capability, type Folder, type Plan, type Profile, type Run, type RunChange, type RunEvent, type Task, type Worktree } from '../api';
+import { api, type Capability, type Folder, type Plan, type Profile, type Run, type RunChange, type RunEvent, type Task, type Workspace, type Worktree } from '../api';
 import { Badge, Empty, ErrorBox, Field, Header, Modal, date, short, useAction } from '../ui';
 
-export function Agents({ workspaceId, folders, plans, tasks, runs, refresh, openRun }: {
+export function GlobalAgents({ workspaces, runs, openRun }: { workspaces: Workspace[]; runs: Run[]; openRun: (run: Run) => void }) {
+  const [workspaceId, setWorkspace] = useState('');
+  const [activeOnly, setActiveOnly] = useState(false);
+  const sessions = runs.filter(run => run.kind === 'agent'
+    && (!workspaceId || run.workspaceId === workspaceId) && (!activeOnly || run.status === 'running'));
+  return <>
+    <Header title="All agents" description="Follow sessions across your workspaces." />
+    <section className="panel">
+      <div className="panel-body inline-form">
+        <Field label="Filter by workspace"><select value={workspaceId} onChange={event => setWorkspace(event.target.value)}>
+          <option value="">All workspaces</option>
+          {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+        </select></Field>
+        <label className="check"><input type="checkbox" checked={activeOnly} onChange={event => setActiveOnly(event.target.checked)} />Running only</label>
+      </div>
+      {!sessions.length && <Empty icon={Bot} title="No matching sessions" />}
+      {sessions.map(run => <button key={run.id} type="button" className="list-row row-button" onClick={() => openRun(run)}>
+        <span className="row-label"><strong>{run.title}</strong><small>{workspaces.find(workspace => workspace.id === run.workspaceId)?.name} · {run.provider} · {date(run.startedAt)}</small></span>
+        <RunBadge run={run} /><ChevronRight size={16} />
+      </button>)}
+    </section>
+  </>;
+}
+
+export function Agents({ workspaceId, folders, plans, tasks, runs, initialTask, refresh, openRun }: {
   workspaceId: string; folders: Folder[]; plans: Plan[]; tasks: Task[]; runs: Run[];
+  initialTask?: Task;
   refresh: () => Promise<void>; openRun: (run: Run) => void;
 }) {
   const [capabilities, setCapabilities] = useState<Capability[]>([]);
-  const [dialog, setDialog] = useState(false);
+  const [dialog, setDialog] = useState(Boolean(initialTask));
   const [loadError, setLoadError] = useState('');
   const action = useAction();
   useEffect(() => {
@@ -38,8 +63,10 @@ export function Agents({ workspaceId, folders, plans, tasks, runs, refresh, open
     </section>
     <CursorHooks workspaceId={workspaceId} folders={folders} />
     <RunHistory runs={runs} openRun={openRun} kind="agent" />
-    {dialog && <AgentForm workspaceId={workspaceId} folders={folders} plans={plans} tasks={tasks} providers={ready}
-      close={() => setDialog(false)} saved={async run => { await refresh(); setDialog(false); openRun(run); }} />}
+    {dialog && (ready.length > 0 && folders.length > 0
+      ? <AgentForm workspaceId={workspaceId} folders={folders} plans={plans} tasks={tasks} providers={ready} initialTask={initialTask}
+        close={() => setDialog(false)} saved={async run => { await refresh(); setDialog(false); openRun(run); }} />
+      : <p className="row-note">A registered folder and an available provider are required to launch this task.</p>)}
   </>;
 }
 
@@ -66,21 +93,27 @@ function CursorHooks({ workspaceId, folders }: { workspaceId: string; folders: F
   </section>;
 }
 
-function AgentForm({ workspaceId, folders, plans, tasks, providers, close, saved }: {
+function AgentForm({ workspaceId, folders, plans, tasks, providers, initialTask, close, saved }: {
   workspaceId: string; folders: Folder[]; plans: Plan[]; tasks: Task[]; providers: Capability[];
+  initialTask?: Task;
   close: () => void; saved: (run: Run) => Promise<void>;
 }) {
-  const [folderId, setFolder] = useState(folders[0]?.id ?? '');
-  const [provider, setProvider] = useState(providers[0]?.id ?? '');
-  const [transport, setTransport] = useState(providers[0]?.acpAvailable ? 'acp' : 'cli');
+  const initialProvider = providers.find(item => item.id === initialTask?.assignedProvider) ?? providers[0];
+  const [folderId, setFolder] = useState(initialTask?.assignedFolderId ?? folders[0]?.id ?? '');
+  const [provider, setProvider] = useState(initialProvider?.id ?? '');
+  const [transport, setTransport] = useState(initialProvider?.acpAvailable ? 'acp' : 'cli');
   const selectedProvider = providers.find(item => item.id === provider);
-  const [title, setTitle] = useState('');
+  const [title, setTitle] = useState(initialTask?.title ?? '');
   const [prompt, setPrompt] = useState('');
-  const [taskId, setTask] = useState('');
+  const [taskId, setTask] = useState(initialTask?.id ?? '');
   const [reference, setRef] = useState('HEAD');
   const action = useAction();
   const git = folders.find(folder => folder.id === folderId)?.isGit;
+  const task = tasks.find(item => item.id === taskId);
+  const assignmentMismatch = (task?.assignedProvider && task.assignedProvider !== provider)
+    || (task?.assignedFolderId && task.assignedFolderId !== folderId);
   return <Modal title="New agent session" submit="Start session" onClose={close} busy={action.busy} error={action.error}
+    disabled={Boolean(assignmentMismatch)}
     onSubmit={() => void action.run(async () => saved(await api.agent(workspaceId,
       { folderId, provider, transport, title, prompt, reference, taskId: taskId || null })))}>
     <Field label="Session name"><input required value={title} onChange={event => setTitle(event.target.value)} maxLength={150} /></Field>
@@ -103,9 +136,16 @@ function AgentForm({ workspaceId, folders, plans, tasks, providers, close, saved
     </Field>
     {git && <Field label="Worktree revision" hint="VibeOps creates a separate detached checkout for this session."><input required value={reference} onChange={event => setRef(event.target.value)} /></Field>}
     <Field label="Linked task (optional)" hint="The selected task description is appended to the prompt.">
-      <select value={taskId} onChange={event => setTask(event.target.value)}><option value="">No task</option>
+      <select value={taskId} onChange={event => {
+        const linked = tasks.find(item => item.id === event.target.value);
+        const assigned = providers.find(item => item.id === linked?.assignedProvider);
+        if (assigned) { setProvider(assigned.id); setTransport(assigned.acpAvailable ? 'acp' : 'cli'); }
+        if (linked?.assignedFolderId) setFolder(linked.assignedFolderId);
+        setTask(event.target.value);
+      }}><option value="">No task</option>
         {tasks.map(task => <option key={task.id} value={task.id}>{plans.find(plan => plan.id === task.planId)?.title} · {task.title}</option>)}</select>
     </Field>
+    {assignmentMismatch && <p className="row-note">Select the assigned provider and folder. If the assigned provider is unavailable, update the task assignment.</p>}
     <Field label="Prompt" hint={provider === 'claude' && transport === 'cli' ? 'Claude CLI can read, list, and search files.' : 'Sessions use the provider’s read-only mode.'}><textarea required rows={5} value={prompt} onChange={event => setPrompt(event.target.value)} maxLength={32000} /></Field>
   </Modal>;
 }

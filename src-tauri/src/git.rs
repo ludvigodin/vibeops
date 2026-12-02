@@ -437,12 +437,139 @@ pub fn diff(path: &Path, mode: &str, base: &str, incoming: &str) -> Result<GitTe
     })
 }
 
-pub fn fetch(path: &Path, remote: &str) -> Result<()> {
+fn configured_remote(path: &Path, remote: &str) -> Result<()> {
     if remote.starts_with('-') || !lines(path, &["remote"])?.iter().any(|name| name == remote) {
         return Err("Select a configured Git remote.".into());
     }
     let ref_check = format!("refs/remotes/{remote}/probe");
     checked(git(path, &["check-ref-format", &ref_check], 1024)?)?;
+    Ok(())
+}
+
+pub fn history(path: &Path, reference: &str) -> Result<GitText> {
+    let commit = resolve(path, reference)?;
+    let output = checked(git(path, &[
+        "log", "-50", "--no-color", "--no-show-signature", "--date=short",
+        "--format=%h  %ad  %s  (%an)", &commit, "--",
+    ], DIFF_LIMIT)?)?;
+    Ok(GitText {
+        text: String::from_utf8_lossy(&output.stdout).into_owned(),
+        truncated: output.truncated,
+    })
+}
+
+fn branch_ref(path: &Path, branch: &str) -> Result<String> {
+    let branch = required(branch, "Branch name", 240)?;
+    if branch.starts_with('-') {
+        return Err("Branch names cannot start with a dash.".into());
+    }
+    let reference = format!("refs/heads/{branch}");
+    checked(git(path, &["check-ref-format", &reference], 1024)?)?;
+    Ok(reference)
+}
+
+pub fn switch_branch(path: &Path, branch: &str, create_from: Option<&str>) -> Result<()> {
+    let reference = branch_ref(path, branch)?;
+    let branch = reference.strip_prefix("refs/heads/").unwrap();
+    if clean_commit(path).is_none() {
+        return Err("Switching branches requires a clean checkout with a commit.".into());
+    }
+    let mut args = vec!["-c", "submodule.recurse=false", "switch", "--no-guess", "--no-overwrite-ignore"];
+    let commit;
+    if let Some(start) = create_from {
+        commit = resolve(path, start)?;
+        args.extend(["--no-track", "--create", branch, &commit]);
+    } else {
+        resolve(path, &reference)?;
+        args.extend(["--", branch]);
+    }
+    checked(git(path, &args, GIT_OUTPUT_LIMIT)?)?;
+    Ok(())
+}
+
+pub fn pull_fast_forward(path: &Path) -> Result<()> {
+    let current = status(path)?;
+    let commit = current.commit.as_deref().filter(|_| current.changes.is_empty())
+        .ok_or("Pull requires a clean checkout with a commit.")?;
+    if current.upstream.is_none() {
+        return Err("Configure a remote upstream for this branch before pulling.".into());
+    }
+    let branch = branch_ref(path, &current.branch)?;
+    let upstream = lines(path, &[
+        "for-each-ref", "--format=%(upstream:remotename)%00%(upstream)", &branch,
+    ])?;
+    let (remote, reference) = upstream.first().and_then(|value| value.split_once('\0'))
+        .ok_or("This branch has no remote upstream.")?;
+    if !reference.starts_with(&format!("refs/remotes/{remote}/")) {
+        return Err("Pull requires an upstream in the remote-tracking namespace.".into());
+    }
+    fetch(path, remote)?;
+    let incoming = resolve(path, reference)?;
+    let checked_again = status(path)?;
+    if checked_again.branch != current.branch || checked_again.commit.as_deref() != Some(commit)
+        || !checked_again.changes.is_empty() || checked_again.upstream != current.upstream
+    {
+        return Err("The checkout changed during fetch. Review it before retrying.".into());
+    }
+    checked(git(path, &[
+        "-c", "submodule.recurse=false", "merge", "--ff-only", "--no-autostash",
+        "--no-overwrite-ignore", &incoming,
+    ], GIT_OUTPUT_LIMIT)?)?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushReview {
+    pub remote: String,
+    pub destination: String,
+    pub branch: String,
+    pub commit: String,
+}
+
+pub fn push_review(path: &Path, remote: &str, branch: &str) -> Result<PushReview> {
+    configured_remote(path, remote)?;
+    let reference = branch_ref(path, branch)?;
+    let destinations = lines(path, &["remote", "get-url", "--push", "--all", "--", remote])?;
+    let [destination] = destinations.as_slice() else {
+        return Err("Push requires exactly one destination URL on the selected remote.".into());
+    };
+    // Keep credentials embedded in remote URLs inside Git's configuration.
+    if destination.contains("://") && destination.split("://").nth(1)
+        .is_some_and(|url| url.split('/').next().is_some_and(|host| host.contains('@')) && !destination.starts_with("ssh://"))
+    {
+        return Err("Use Git's credential helper for this remote before pushing from VibeOps.".into());
+    }
+    Ok(PushReview {
+        remote: remote.into(),
+        destination: destination.clone(),
+        branch: reference.strip_prefix("refs/heads/").unwrap().into(),
+        commit: resolve(path, "HEAD")?,
+    })
+}
+
+pub fn push(path: &Path, reviewed: &PushReview) -> Result<()> {
+    if push_review(path, &reviewed.remote, &reviewed.branch)? != *reviewed {
+        return Err("The commit or destination changed. Review the push again.".into());
+    }
+    let reference = branch_ref(path, &reviewed.branch)?;
+    let refspec = format!("{}:{reference}", reviewed.commit);
+    let mirror = format!("remote.{}.mirror=false", reviewed.remote);
+    let output = git_with_timeout(path, &[
+        "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+        "-c", "protocol.ssh.allow=always", "-c", "protocol.file.allow=always",
+        "-c", &mirror, "-c", "push.pushOption=", "-c", "push.gpgSign=false",
+        "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "--",
+        &reviewed.remote, &refspec,
+    ], GIT_OUTPUT_LIMIT, Duration::from_secs(120))?;
+    if !output.status.success() {
+        return Err("Push was rejected or failed. Check Git authentication and whether the destination branch can fast-forward.".into());
+    }
+    Ok(())
+}
+
+pub fn fetch(path: &Path, remote: &str) -> Result<()> {
+    configured_remote(path, remote)?;
     let refspec = format!("+refs/heads/*:refs/remotes/{remote}/*");
     let output = git_with_timeout(
         path,
@@ -524,10 +651,6 @@ pub fn make_worktree(
 ) -> Result<Worktree> {
     let path = repo_path(folder)?;
     let commit = resolve(&path, reference)?;
-    if let Some(existing) = reusable_worktree(store, data, folder, &commit)? {
-        return Ok(existing);
-    }
-    prune_unused_worktrees(store, data, folder, &commit)?;
     let worktree_id = id();
     let workspace_path = data.join("worktrees").join(&folder.workspace_id);
     fs::create_dir_all(&workspace_path).map_err(error)?;
@@ -556,7 +679,6 @@ pub fn make_worktree(
         Duration::from_secs(120),
     )?)?;
     if let Err(cause) = store.add_worktree(&item) {
-        remove_worktree_disk(&path, &item.path);
         return Err(format!(
             "Worktree created at {} but its registration failed: {cause}",
             item.path
@@ -565,58 +687,35 @@ pub fn make_worktree(
     Ok(item)
 }
 
-fn reusable_worktree(
+pub fn remove_worktree(
     store: &Store,
     data: &Path,
     folder: &Folder,
-    commit: &str,
-) -> Result<Option<Worktree>> {
-    for item in store.worktrees_for_commit(&folder.id, commit)? {
-        match checkout_path(data, folder, &item) {
-            Ok(checkout) if status(&checkout)?.changes.is_empty() => return Ok(Some(item)),
-            Ok(_) => {}
-            Err(_) if !store.worktree_in_use(&item.id)? => {
-                remove_worktree_disk(&repo_path(folder)?, &item.path);
-                let _ = store.delete_worktree(&item.id);
-            }
-            Err(_) => {}
-        }
-    }
-    Ok(None)
-}
-
-fn prune_unused_worktrees(
-    store: &Store,
-    data: &Path,
-    folder: &Folder,
-    commit: &str,
+    item: &Worktree,
 ) -> Result<()> {
     let repo = repo_path(folder)?;
-    for item in store.worktrees_for_commit(&folder.id, commit)? {
-        if store.worktree_in_use(&item.id)? {
-            continue;
+    store.remove_worktree(&item.id, || {
+        let checkout = checkout_path(data, folder, item)?;
+        let current = status(&checkout)?;
+        if current.branch != "(detached)"
+            || current.commit.as_deref() != Some(item.commit.as_str())
+        {
+            return Err("The checkout changed revisions. Preserve its work before removing it with Git.".into());
         }
-        match checkout_path(data, folder, &item) {
-            Ok(checkout) if !status(&checkout)?.changes.is_empty() => continue,
-            Ok(_) | Err(_) => {
-                remove_worktree_disk(&repo, &item.path);
-                let _ = store.delete_worktree(&item.id);
-            }
+        let files = checked(git(
+            &checkout,
+            &["status", "--porcelain", "--untracked-files=normal", "--ignored"],
+            GIT_OUTPUT_LIMIT,
+        )?)?;
+        if !files.stdout.is_empty() || files.truncated {
+            return Err("The worktree contains changes, untracked files, or ignored files.".into());
         }
-    }
-    Ok(())
-}
-
-fn remove_worktree_disk(repo: &Path, worktree_path: &str) {
-    let _ = git_with_timeout(
-        repo,
-        &["worktree", "remove", "--force", "--", worktree_path],
-        GIT_OUTPUT_LIMIT,
-        Duration::from_secs(60),
-    );
-    let path = Path::new(worktree_path);
-    if path.exists() {
-        let _ = fs::remove_dir_all(path);
-    }
-    let _ = git(repo, &["worktree", "prune"], GIT_OUTPUT_LIMIT);
+        checked(git_with_timeout(
+            &repo,
+            &["worktree", "remove", "--", &item.path],
+            GIT_OUTPUT_LIMIT,
+            Duration::from_secs(60),
+        )?)?;
+        Ok(())
+    })
 }

@@ -94,7 +94,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .brand {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-1);
   padding-inline: var(--space-2);
   font: 600 26px/1.1 var(--display);
   letter-spacing: -.035em;
@@ -103,17 +103,8 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   flex: 0 0 36px;
   width: 36px;
   height: 36px;
-  position: relative;
-  border-radius: 10px;
-  background: linear-gradient(145deg, #ab89fa, #7955d0);
-  box-shadow: inset 0 0 0 1px #ffffff30, 0 4px 12px #21113b90;
-}
-.brand-mark::before {
-  content: '';
-  position: absolute;
-  inset: 9px 7px 8px;
-  background: #fff;
-  clip-path: polygon(0 0,17% 0,34% 64%,47% 25%,59% 25%,72% 61%,85% 0,100% 0,77% 100%,65% 100%,52% 62%,40% 100%,27% 100%);
+  object-fit: contain;
+  display: block;
 }
 .workspace-switch { margin-top: var(--space-8); }
 .nav-caption {
@@ -215,6 +206,26 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   color: var(--dim);
   font: var(--text-xs)/1.4 var(--mono);
   white-space: nowrap;
+}
+.update-button {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-2);
+  padding: 0 var(--space-2);
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: var(--text-xs)/1.4 var(--mono);
+  text-align: left;
+}
+.update-button:disabled { color: var(--dim); }
+.update-button:not(:disabled):hover { color: #efe2ff; }
+.update-error {
+  margin: var(--space-2) var(--space-2) 0;
+  color: #ffb6c3;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .app-main { display: grid; grid-template-rows: 60px minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); min-width: 0; min-height: 0; }
@@ -634,7 +645,7 @@ dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 50
   :root { --gutter: 24px; }
   .app-shell { grid-template-columns: 192px minmax(0, 1fr); }
   .sidebar { padding-inline: var(--space-3); }
-  .brand { gap: var(--space-2); padding-inline: var(--space-1); font-size: 24px; }
+  .brand { padding-inline: var(--space-1); font-size: 24px; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metric-value strong { font-size: 32px; }
   .dashboard-grid.equal { grid-template-columns: minmax(0, 1fr); }

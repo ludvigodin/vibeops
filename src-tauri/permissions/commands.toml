@@ -133,35 +133,3 @@ identifier = "allow-update-secret"
 description = "Save or remove a workspace CI credential in the Keychain."
 commands.allow = ["update_secret"]
 
-[[set]]
-identifier = "default"
-description = "All VibeOps local IPC commands for the main window."
-permissions = [
-  "allow-snapshot",
-  "allow-create-workspace",
-  "allow-create-project",
-  "allow-register-folder",
-  "allow-git-status",
-  "allow-git-diff",
-  "allow-git-fetch",
-  "allow-git-merge-preview",
-  "allow-create-worktree",
-  "allow-save-plan",
-  "allow-save-task",
-  "allow-agent-capabilities",
-  "allow-cursor-hook-setup",
-  "allow-start-agent",
-  "allow-save-profile",
-  "allow-start-test",
-  "allow-run-events",
-  "allow-cancel-run",
-  "allow-create-release",
-  "allow-approve-release",
-  "allow-release-readiness",
-  "allow-ci-preview",
-  "allow-ci-workflow-preview",
-  "allow-ci-dispatches",
-  "allow-refresh-staging-run",
-  "allow-dispatch-staging",
-  "allow-update-secret"
-]

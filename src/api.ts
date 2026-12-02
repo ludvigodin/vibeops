@@ -7,7 +7,8 @@ export type Worktree = { id: string; folderId: string; path: string; commit: str
 export type Status = 'todo' | 'in_progress' | 'done';
 export type Entry = { id: string; title: string; markdown: string; status: Status };
 export type Plan = Entry & { workspaceId: string };
-export type Task = Entry & { planId: string };
+export type TaskDetails = { acceptance: string; assignedProvider: string | null; assignedFolderId: string | null; dependencies: string[] };
+export type Task = Entry & TaskDetails & { planId: string };
 export type Profile = { id: string; folderId: string; name: string; config: string; project: string; grep: string };
 type TestReport = { passed: number; failed: number; flaky: number; skipped: number; durationMs: number; verifiedCommit?: string | null };
 export type Run = {
@@ -45,6 +46,7 @@ export type GitStatus = {
   changes: { path: string; code: string; originalPath: string | null }[]; branches: string[]; remotes: string[];
 };
 export type GitText = { text: string; truncated: boolean };
+export type PushReview = { remote: string; destination: string; branch: string; commit: string };
 export type MergePreview = { base: string; incoming: string; clean: boolean; text: string };
 export type Capability = { id: string; name: string; executable: string | null; ready: boolean; acpAvailable: boolean; detail: string; transport: string };
 export type ApprovalStep = 'staging' | 'evidence' | 'production';
@@ -81,9 +83,20 @@ export const api = {
     invoke<MergePreview>('git_merge_preview', { workspaceId, folderId, base, incoming, worktreeId }),
   worktree: (workspaceId: string, folderId: string, reference: string) =>
     invoke<Worktree>('create_worktree', { workspaceId, folderId, reference }),
+  removeWorktree: (workspaceId: string, folderId: string, worktreeId: string) =>
+    invoke<void>('remove_worktree', { workspaceId, folderId, worktreeId, confirmed: true }),
+  history: (workspaceId: string, folderId: string, worktreeId: string | null, reference: string) =>
+    invoke<GitText>('git_history', { workspaceId, folderId, worktreeId, reference }),
+  switchBranch: (workspaceId: string, folderId: string, branch: string, createFrom: string | null) =>
+    invoke<void>('git_switch_branch', { workspaceId, folderId, branch, createFrom }),
+  pull: (workspaceId: string, folderId: string) => invoke<void>('git_pull', { workspaceId, folderId }),
+  reviewPush: (workspaceId: string, folderId: string, remote: string, branch: string) =>
+    invoke<PushReview>('git_review_push', { workspaceId, folderId, remote, branch }),
+  push: (workspaceId: string, folderId: string, review: PushReview) =>
+    invoke<void>('git_push', { workspaceId, folderId, review, confirmed: true }),
   plan: (workspaceId: string, entry: Omit<Entry, 'id'> & { id: string | null }) =>
     invoke<string>('save_plan', { workspaceId, entry }),
-  task: (workspaceId: string, planId: string, entry: Omit<Entry, 'id'> & { id: string | null }) =>
+  task: (workspaceId: string, planId: string, entry: Omit<Entry, 'id'> & TaskDetails & { id: string | null }) =>
     invoke<string>('save_task', { workspaceId, planId, entry }),
   capabilities: () => invoke<Capability[]>('agent_capabilities'),
   cursorHook: (workspaceId: string, folderId: string) => invoke<CursorHookConfig>('cursor_hook_setup', { workspaceId, folderId }),

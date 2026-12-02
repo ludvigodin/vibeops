@@ -68,6 +68,17 @@ pub struct Task {
     pub title: String,
     pub markdown: String,
     pub status: String,
+    #[serde(flatten)]
+    pub details: TaskDetails,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TaskDetails {
+    pub acceptance: String,
+    pub assigned_provider: Option<String>,
+    pub assigned_folder_id: Option<String>,
+    pub dependencies: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -100,6 +111,8 @@ pub struct TestSummary {
     pub skipped: u64,
     pub duration_ms: u64,
     pub verified_commit: Option<String>,
+    pub profile: Option<TestProfile>,
+    pub report_saved: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -140,11 +153,24 @@ pub struct RunChange {
     pub event: Option<RunEvent>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pin {
     pub folder_id: String,
     pub commit: String,
+    pub version: String,
+    pub migration_version: String,
+    pub test_profile: Option<TestProfile>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PinInput {
+    pub folder_id: String,
+    pub commit: String,
+    pub version: String,
+    pub migration_version: String,
+    pub test_profile_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -174,6 +200,41 @@ pub struct Dispatch {
     pub detail: Option<String>,
     pub remote_run_id: Option<i64>,
     pub remote_run: Option<WorkflowRun>,
+    pub promote: bool,
+    pub staging: Option<DeploymentEvidence>,
+    pub production: Option<DeploymentEvidence>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentComponent {
+    pub folder_id: String,
+    pub commit: String,
+    pub artifact_id: i64,
+    pub artifact_digest: String,
+    pub deployment_id: String,
+    pub migration_version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentEvidence {
+    pub manifest_id: String,
+    pub dispatch_id: String,
+    pub run_id: i64,
+    pub deployment_id: i64,
+    pub report_artifact_id: i64,
+    pub verified_at: String,
+    pub components: Vec<DeploymentComponent>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseEvent {
+    pub sequence: i64,
+    pub kind: String,
+    pub detail: String,
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

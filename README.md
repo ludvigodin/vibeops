@@ -1,5 +1,7 @@
 # VibeOps
 
+![VibeOps operations overview](docs/overview.png)
+
 A local-first macOS desktop command center for development across independent companies, clients, and personal projects. VibeOps uses Tauri v2, Rust, React, TypeScript, SQLite, and Git.
 
 ## Run locally
@@ -13,13 +15,17 @@ npm run tauri dev
 
 Open **Overview → New workspace → Open projects → New project**. Register a repository root or any ordinary directory using its existing path. The workspace switcher includes an **All workspaces** dashboard. On macOS, the database and managed worktrees are stored under `~/Library/Application Support/app.vibeops.desktop/`.
 
-To build a local application bundle:
+To build a local application bundle and install it:
 
 ```sh
-npm run tauri build -- --bundles app
+npm run bundle
 ```
 
-The app bundle is written under `src-tauri/target/release/bundle/macos/`. Signing and notarization for distribution require an Apple developer identity. The desktop target and Keychain integration were developed for macOS.
+Copy `src-tauri/target/release/bundle/macos/VibeOps.app` to `/Applications`, then open it from Spotlight. The installed app checks the public GitHub release on launch. When a newer signed version is available, the sidebar offers to download it and relaunch.
+
+To publish an update, bump `version` in `src-tauri/tauri.conf.json`, commit that change, and push a matching tag such as `v0.1.1`. The release workflow builds the macOS app and uploads `latest.json` to GitHub Releases. Signing uses the private key at `~/.tauri/vibeops.key`. Keep that file on this Mac, and store the same key as the `TAURI_SIGNING_PRIVATE_KEY` Actions secret before the first tagged release.
+
+The app bundle is written under `src-tauri/target/release/bundle/macos/`. Signing and notarization for copies you send to other Macs require an Apple developer identity. The desktop target and Keychain integration were developed for macOS.
 
 ## What you can do
 

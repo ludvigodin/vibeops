@@ -1,7 +1,7 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { ArrowDownToLine, ArrowLeft, ChevronRight, FileDiff, FolderGit2, FolderOpen, GitBranch, GitMerge, Plus, RefreshCw, Terminal } from 'lucide-react';
 import { useEffect, useId, useState } from 'react';
-import { api, type DiffMode, type Folder, type GitStatus, type GitText, type MergePreview, type Project, type Worktree } from '../api';
+import { api, type DiffMode, type Folder, type GitStatus, type GitText, type MergePreview, type Project, type PushReview, type Worktree } from '../api';
 import { Badge, Empty, ErrorBox, Field, Header, Modal, short, useAction } from '../ui';
 
 export function Projects({ workspaceId, projects, folders, worktrees, checkout, refresh }: {
@@ -9,13 +9,17 @@ export function Projects({ workspaceId, projects, folders, worktrees, checkout, 
   checkout?: { folderId: string; worktreeId: string }; refresh: () => Promise<void>;
 }) {
   const [dialog, setDialog] = useState<'project' | Project>();
+  const [mergeCenter, setMergeCenter] = useState(false);
   const [selected, setSelected] = useState(() => folders.find(folder => folder.id === checkout?.folderId));
   if (selected) return <Repository key={selected.id} folder={selected}
     worktrees={worktrees.filter(tree => tree.folderId === selected.id)} initialWorktreeId={checkout?.folderId === selected.id ? checkout.worktreeId : undefined} back={() => setSelected(undefined)} refresh={refresh} />;
+  const repositories = folders.filter(folder => folder.isGit);
+  if (mergeCenter) return <MergeCenter workspaceId={workspaceId} folders={repositories} back={() => setMergeCenter(false)} />;
 
   return <>
     <Header title="Projects" description="Connect existing repositories and folders to this workspace."
-      actions={<button type="button" className="button primary" onClick={() => setDialog('project')}><Plus size={17} />New project</button>} />
+      actions={<><button type="button" className="button secondary" disabled={!repositories.length} onClick={() => setMergeCenter(true)}><GitMerge size={17} />Merge center</button>
+        <button type="button" className="button primary" onClick={() => setDialog('project')}><Plus size={17} />New project</button></>} />
     {!projects.length
       ? <section className="panel"><Empty icon={FolderOpen} title="Add your first project" description="A project can contain multiple Git repositories and ordinary folders."
         action={<button type="button" className="button secondary" onClick={() => setDialog('project')}><Plus size={16} />Create project</button>} /></section>
@@ -39,6 +43,54 @@ export function Projects({ workspaceId, projects, folders, worktrees, checkout, 
       saved={async project => { await refresh(); setDialog(project); }} />}
     {dialog && dialog !== 'project' && <FolderForm project={dialog} close={() => setDialog(undefined)}
       saved={async () => { await refresh(); setDialog(undefined); }} />}
+  </>;
+}
+
+function MergeCenter({ workspaceId, folders, back }: { workspaceId: string; folders: Folder[]; back: () => void }) {
+  const [revisions, setRevisions] = useState<Record<string, { base: string; incoming: string }>>({});
+  const [results, setResults] = useState<Record<string, { preview?: MergePreview; error?: string }>>({});
+  const action = useAction();
+  const selection = folders.filter(folder => revisions[folder.id]?.incoming.trim());
+  return <>
+    <button type="button" className="text-button back" onClick={back}><ArrowLeft size={16} />Projects</button>
+    <Header title="Merge center" description="Enter incoming revisions for the repositories you want to check." />
+    <form className="stack" onSubmit={event => {
+      event.preventDefault();
+      void action.run(async () => {
+        setResults({});
+        const previews = await Promise.all(selection.map(async folder => {
+          const { base, incoming } = revisions[folder.id];
+          try { return [folder.id, { preview: await api.merge(workspaceId, folder.id, base, incoming, null) }] as const; }
+          catch (cause) { return [folder.id, { error: String(cause) }] as const; }
+        }));
+        setResults(Object.fromEntries(previews));
+      });
+    }}>
+      {folders.map(folder => {
+        const value = revisions[folder.id] ?? { base: 'HEAD', incoming: '' };
+        const result = results[folder.id];
+        function update(field: 'base' | 'incoming', revision: string) {
+          setRevisions(current => ({ ...current, [folder.id]: { ...value, [field]: revision } }));
+          setResults({});
+        }
+        return <section className="panel" key={folder.id}>
+          <div className="panel-heading"><h2>{folder.name}</h2></div>
+          <div className="panel-body stack">
+            <div className="form-grid">
+              <Field label="Base revision"><input value={value.base} disabled={action.busy} onChange={event => update('base', event.target.value)} /></Field>
+              <Field label="Incoming revision"><input value={value.incoming} disabled={action.busy} onChange={event => update('incoming', event.target.value)} /></Field>
+            </div>
+            <ErrorBox message={result?.error} />
+            {result?.preview && <div className="feedback"><div>
+              <Badge status={result.preview.clean ? 'ready' : 'blocked'} label={result.preview.clean ? 'No merge conflicts' : 'Merge conflicts'} />
+              <p><code>{short(result.preview.base)} ← {short(result.preview.incoming)}</code></p>
+              {result.preview.text && <pre>{result.preview.text}</pre>}
+            </div></div>}
+          </div>
+        </section>;
+      })}
+      <button type="submit" className="button primary" disabled={action.busy || !selection.length || selection.some(folder => !revisions[folder.id].base.trim())}>Preview selected merges</button>
+    </form>
   </>;
 }
 
@@ -109,6 +161,12 @@ function Checkout({ folder, worktreeId, worktrees, inspect, refresh }: {
   const [reference, setRef] = useState('HEAD');
   const [diff, setDiff] = useState<GitText>();
   const [preview, setPreview] = useState<MergePreview>();
+  const [history, setHistory] = useState<GitText>();
+  const [branchName, setBranchName] = useState('');
+  const [branchMode, setBranchMode] = useState<'switch' | 'create'>('switch');
+  const [pushTarget, setPushTarget] = useState('');
+  const [review, setReview] = useState<PushReview>();
+  const [remove, setRemove] = useState(false);
   const [note, setNote] = useState('');
   const action = useAction();
   const branchList = useId();
@@ -127,6 +185,10 @@ function Checkout({ folder, worktreeId, worktrees, inspect, refresh }: {
     setStatus(value);
     setLoadError('');
     setRemote(old => value.remotes.includes(old) ? old : value.remotes[0] ?? '');
+    setDiff(undefined);
+    setPreview(undefined);
+    setHistory(undefined);
+    setReview(undefined);
   }
 
   return <>
@@ -152,6 +214,9 @@ function Checkout({ folder, worktreeId, worktrees, inspect, refresh }: {
             <button type="button" className="button secondary" disabled={action.busy || !remote} onClick={() => void action.run(async () => {
               setNote(''); await api.fetch(workspaceId, id, remote); setNote(`Fetched branches from ${remote}.`); await reload();
             })}><ArrowDownToLine size={16} />Fetch remote</button>
+            <button type="button" className="button secondary" disabled={action.busy || !status.upstream || !!status.changes.length} onClick={() => void action.run(async () => {
+              setNote(''); await api.pull(workspaceId, id); await reload(); setNote('Fast-forward pull completed.');
+            })}>Pull fast-forward</button>
           </div>}
           {!!status.changes.length && <details open><summary>Changed files</summary>
             <ul className="file-list">{status.changes.map(change => <li key={change.path}>
@@ -161,6 +226,30 @@ function Checkout({ folder, worktreeId, worktrees, inspect, refresh }: {
           <details><summary>Local and remote branches ({status.branches.length})</summary>
             <ul className="file-list">{status.branches.map(branch => <li key={branch}>{branch}</li>)}</ul>
           </details>
+          {!worktreeId && status.commit && <details><summary>Manage branches and push</summary>
+            <div className="stack">
+              <div className="inline-form">
+                <Field label="Branch operation"><select value={branchMode} onChange={event => setBranchMode(event.target.value === 'create' ? 'create' : 'switch')}>
+                  <option value="switch">Switch</option><option value="create">Create and switch</option>
+                </select></Field>
+                <Field label="Local branch"><input value={branchName} onChange={event => setBranchName(event.target.value)} /></Field>
+                <button type="button" className="button secondary" disabled={action.busy || !branchName.trim() || !!status.changes.length}
+                  onClick={() => void action.run(async () => {
+                    setNote(''); await api.switchBranch(workspaceId, id, branchName, branchMode === 'create' ? status.commit : null); await reload();
+                  })}>{branchMode === 'create' ? 'Create branch' : 'Switch branch'}</button>
+              </div>
+              {!!remote && <div className="inline-form">
+                <Field label="Destination branch"><input placeholder={status.branch} value={pushTarget} onChange={event => setPushTarget(event.target.value)} /></Field>
+                <button type="button" className="button secondary" disabled={action.busy || (!pushTarget.trim() && status.branch === '(detached)')}
+                  onClick={() => void action.run(async () => { setReview(await api.reviewPush(workspaceId, id, remote, pushTarget || status.branch)); })}>Review push</button>
+              </div>}
+            </div>
+          </details>}
+          {status.commit && <div className="inline-form">
+            <button type="button" className="button secondary" disabled={action.busy}
+              onClick={() => void action.run(async () => setHistory(await api.history(workspaceId, id, worktreeId, 'HEAD')))}>Show commit history</button>
+          </div>}
+          {history && <pre className="code-output">{history.text}{history.truncated && '\n[Output truncated]'}</pre>}
         </div>
       </section>
       <datalist id={branchList}>{status.branches.map(branch => <option key={branch} value={branch} />)}</datalist>
@@ -202,6 +291,7 @@ function Checkout({ folder, worktreeId, worktrees, inspect, refresh }: {
               onClick={() => inspect(tree.id)}>
               <span className="row-label"><code>{short(tree.commit)}</code><small className="path">{tree.path}</small></span><ChevronRight size={16} />
             </button>)}
+            {worktreeId && <button type="button" className="button secondary" onClick={() => setRemove(true)}>Remove selected worktree</button>}
           </div>
         </section>
       </div>
@@ -210,5 +300,17 @@ function Checkout({ folder, worktreeId, worktrees, inspect, refresh }: {
         <pre className="code-output">{diff.text || 'No tracked changes for this diff.'}</pre>
       </section>}
     </>}
+    {review && <Modal title="Approve push" submit="Push commit" busy={action.busy} error={action.error} onClose={() => setReview(undefined)}
+      onSubmit={() => void action.run(async () => {
+        await api.push(workspaceId, id, review); setReview(undefined); setNote('Push completed.'); await reload();
+      })}>
+      <p>Push <code>{review.commit}</code> to <code>{review.destination}</code>, branch <code>{review.branch}</code>.</p>
+    </Modal>}
+    {remove && worktreeId && <Modal title="Remove worktree" submit="Remove worktree" busy={action.busy} error={action.error} onClose={() => setRemove(false)}
+      onSubmit={() => void action.run(async () => {
+        await api.removeWorktree(workspaceId, id, worktreeId); await refresh(); inspect('');
+      })}>
+      <p>Remove <code>{worktrees.find(tree => tree.id === worktreeId)?.path}</code> from disk. Git will reject removal if the checkout contains files or changes that need to be kept.</p>
+    </Modal>}
   </>;
 }

@@ -1,6 +1,6 @@
 use crate::{
     git,
-    model::{id, now, required, Pin, Release, Result},
+    model::{id, now, required, Pin, PinInput, Release, Result},
     store::Store,
 };
 use serde::{Deserialize, Serialize};
@@ -83,21 +83,38 @@ pub fn create(
     store: &Store,
     workspace_id: &str,
     name: &str,
-    mut pins: Vec<Pin>,
+    inputs: Vec<PinInput>,
     require_tests: bool,
 ) -> Result<Release> {
     let name = required(name, "Manifest name", 100)?;
     store.workspace(workspace_id)?;
-    if pins.is_empty() || pins.len() > 100 {
+    if inputs.is_empty() || inputs.len() > 100 {
         return Err("Select between one and 100 repositories to pin.".into());
     }
     let mut seen = BTreeSet::new();
-    for pin in &mut pins {
+    let mut pins = Vec::new();
+    for pin in inputs {
         if !seen.insert(pin.folder_id.clone()) {
             return Err("Each folder can be pinned once per manifest.".into());
         }
         let folder = store.folder(workspace_id, &pin.folder_id)?;
-        pin.commit = git::resolve(&git::repo_path(&folder)?, &pin.commit)?;
+        let commit = git::resolve(&git::repo_path(&folder)?, &pin.commit)?;
+        let test_profile = pin.test_profile_id.as_deref().map(|id| store.profile(workspace_id, id)).transpose()?;
+        if test_profile.as_ref().is_some_and(|profile| profile.folder_id != folder.id || !profile.grep.trim().is_empty()) {
+            return Err("Select an unfiltered Playwright profile registered to the repository.".into());
+        }
+        if require_tests && test_profile.is_none() {
+            return Err("Select a required Playwright profile for each pinned repository.".into());
+        }
+        pins.push(Pin {
+            folder_id: pin.folder_id,
+            commit,
+            version: if pin.version.trim().is_empty() { name.clone() } else { required(&pin.version, "Project version", 100)? },
+            migration_version: if pin.migration_version.trim().is_empty() { String::new() } else {
+                required(&pin.migration_version, "Migration version", 100)?
+            },
+            test_profile,
+        });
     }
     let release = Release {
         id: id(),
@@ -119,7 +136,6 @@ pub fn approve(
     workspace_id: &str,
     release_id: &str,
     step: &str,
-    evidence: &str,
 ) -> Result<()> {
     let release = store.release(workspace_id, release_id)?;
     check_tests(store, &release)?;
@@ -128,7 +144,7 @@ pub fn approve(
         let path = git::repo_path(&folder)?;
         git::resolve(&path, &pin.commit)?;
     }
-    store.approve_release(workspace_id, release_id, step, evidence)
+    store.approve_release(workspace_id, release_id, step)
 }
 
 pub fn check_tests(store: &Store, release: &Release) -> Result<()> {
@@ -146,6 +162,9 @@ pub fn update_secret(
     environment: Environment,
     secret: Option<String>,
 ) -> Result<()> {
+    if matches!(environment, Environment::Production) && secret.is_some() {
+        return Err("Configure production secrets in the protected CI environment.".into());
+    }
     let account = keychain_account(workspace_id, provider, environment);
     platform_keychain(&account, secret.map(Zeroizing::new))
 }

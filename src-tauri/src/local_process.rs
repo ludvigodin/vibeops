@@ -43,6 +43,7 @@ pub struct Launch {
     pub report_dir: Option<tempfile::TempDir>,
     pub acp: Option<acp::Session>,
     pub test_commit: Option<String>,
+    pub test_profile: Option<crate::model::TestProfile>,
 }
 
 impl ProcessManager {
@@ -250,6 +251,11 @@ impl ProcessManager {
                                 git::clean_commit(Path::new(&running.cwd)).as_ref() == Some(commit)
                             });
                         }
+                        report.profile = launch.test_profile.clone();
+                        match save_report(dir.path(), &running.id) {
+                            Ok(()) => report.report_saved = true,
+                            Err(cause) => observer.log("system", "error", &format!("Could not retain Playwright report: {cause}")),
+                        }
                         Some(report)
                     }
                     Err(cause) => {
@@ -453,8 +459,9 @@ struct PlaywrightStats {
     duration: f64,
 }
 
+const REPORT_LIMIT: u64 = 32 * 1024 * 1024;
+
 pub fn test_summary(path: &Path) -> Result<TestSummary> {
-    const REPORT_LIMIT: u64 = 32 * 1024 * 1024;
     let file = fs::File::open(path).map_err(error)?;
     if file.metadata().map_err(error)?.len() > REPORT_LIMIT {
         return Err("JSON report exceeds 32 MiB.".into());
@@ -469,7 +476,35 @@ pub fn test_summary(path: &Path) -> Result<TestSummary> {
         skipped: stats.skipped,
         duration_ms: stats.duration.round() as u64,
         verified_commit: None,
+        profile: None,
+        report_saved: false,
     })
+}
+
+fn save_report(dir: &Path, run_id: &str) -> Result<()> {
+    let path = dir.canonicalize().map_err(error)?.join("results.json");
+    if path.canonicalize().map_err(error)? != path {
+        return Err("The report path must be a regular file in the run's output directory.".into());
+    }
+    let reports = dir.parent().ok_or("Missing report directory.")?.join("reports");
+    fs::create_dir_all(&reports).map_err(error)?;
+    let target = reports.join(format!("{run_id}.json"));
+    let mut staged = tempfile::NamedTempFile::new_in(&reports).map_err(error)?;
+    copy_report(&path, &mut staged)?;
+    staged.persist_noclobber(target).map_err(error)?;
+    Ok(())
+}
+
+pub fn copy_report(path: &Path, output: &mut impl std::io::Write) -> Result<()> {
+    let file = fs::File::open(path).map_err(error)?;
+    if !file.metadata().map_err(error)?.is_file() || file.metadata().map_err(error)?.len() > REPORT_LIMIT {
+        return Err("Playwright report is unavailable or exceeds 32 MiB.".into());
+    }
+    let count = std::io::copy(&mut file.take(REPORT_LIMIT + 1), output).map_err(error)?;
+    if count > REPORT_LIMIT {
+        return Err("Playwright report exceeds 32 MiB.".into());
+    }
+    Ok(())
 }
 
 pub fn search_paths() -> Vec<PathBuf> {

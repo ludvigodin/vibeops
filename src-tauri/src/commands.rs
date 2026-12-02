@@ -12,6 +12,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_dialog::DialogExt;
 
 pub struct AppState {
     pub store: Store,
@@ -201,6 +202,86 @@ pub async fn create_worktree(
     blocking(move || git::make_worktree(&store, &data, &folder, &reference)).await
 }
 
+#[tauri::command]
+pub async fn remove_worktree(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    folder_id: String,
+    worktree_id: String,
+    confirmed: bool,
+) -> Result<()> {
+    if !confirmed {
+        return Err("Confirm removing the selected worktree.".into());
+    }
+    let folder = state.store.folder(&workspace_id, &folder_id)?;
+    let item = state.store.worktree(&folder.id, &worktree_id)?;
+    let (store, data) = (state.store.clone(), state.data.clone());
+    blocking(move || git::remove_worktree(&store, &data, &folder, &item)).await
+}
+
+#[tauri::command]
+pub async fn git_history(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    folder_id: String,
+    worktree_id: Option<String>,
+    reference: String,
+) -> Result<git::GitText> {
+    let (store, data) = (state.store.clone(), state.data.clone());
+    blocking(move || git::history(
+        &git_path(&store, &data, &workspace_id, &folder_id, worktree_id.as_deref())?, &reference,
+    )).await
+}
+
+#[tauri::command]
+pub async fn git_switch_branch(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    folder_id: String,
+    branch: String,
+    create_from: Option<String>,
+) -> Result<()> {
+    let folder = state.store.folder(&workspace_id, &folder_id)?;
+    blocking(move || git::switch_branch(&git::repo_path(&folder)?, &branch, create_from.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn git_pull(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    folder_id: String,
+) -> Result<()> {
+    let folder = state.store.folder(&workspace_id, &folder_id)?;
+    blocking(move || git::pull_fast_forward(&git::repo_path(&folder)?)).await
+}
+
+#[tauri::command]
+pub async fn git_review_push(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    folder_id: String,
+    remote: String,
+    branch: String,
+) -> Result<git::PushReview> {
+    let folder = state.store.folder(&workspace_id, &folder_id)?;
+    blocking(move || git::push_review(&git::repo_path(&folder)?, &remote, &branch)).await
+}
+
+#[tauri::command]
+pub async fn git_push(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    folder_id: String,
+    review: git::PushReview,
+    confirmed: bool,
+) -> Result<()> {
+    if !confirmed {
+        return Err("Confirm the exact push destination and commit.".into());
+    }
+    let folder = state.store.folder(&workspace_id, &folder_id)?;
+    blocking(move || git::push(&git::repo_path(&folder)?, &review)).await
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryInput {
@@ -208,6 +289,8 @@ pub struct EntryInput {
     title: String,
     markdown: String,
     status: String,
+    #[serde(flatten)]
+    details: TaskDetails,
 }
 
 #[tauri::command]
@@ -236,9 +319,8 @@ pub fn save_task(
         &workspace_id,
         &plan_id,
         entry.id,
-        entry.title,
-        entry.markdown,
-        entry.status,
+        [entry.title, entry.markdown, entry.status],
+        entry.details,
     )
 }
 
@@ -286,11 +368,20 @@ pub async fn start_agent(
         let title = required(&input.title, "Session name", 150)?;
         let mut prompt = required(&input.prompt, "Agent prompt", 32_000)?;
         if let Some(task_id) = &input.task_id {
-            let task = store.task(&workspace_id, task_id)?;
+            let task = store.task_for_launch(&workspace_id, task_id)?;
+            if task.details.assigned_provider.as_ref().is_some_and(|provider| *provider != input.provider) {
+                return Err("Select the provider assigned to this task.".into());
+            }
+            if task.details.assigned_folder_id.as_ref().is_some_and(|folder| *folder != input.folder_id) {
+                return Err("Select the folder assigned to this task.".into());
+            }
             prompt.push_str(&format!(
                 "\n\nLinked task: {}\n{}",
                 task.title, task.markdown
             ));
+            if !task.details.acceptance.is_empty() {
+                prompt.push_str(&format!("\n\nAcceptance criteria:\n{}", task.details.acceptance));
+            }
             required(&prompt, "Combined prompt and task", 32_000)?;
         }
         let adapter = providers::Adapter::from_id(&input.provider)?;
@@ -432,6 +523,31 @@ pub async fn start_test(
 }
 
 #[tauri::command]
+pub async fn export_test_report(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: String,
+    run_id: String,
+) -> Result<bool> {
+    let run = state.store.run(&workspace_id, &run_id)?;
+    if run.kind != "test" || !run.report.as_ref().is_some_and(|report| report["reportSaved"] == true) {
+        return Err("This run has no saved Playwright report.".into());
+    }
+    let path = state.data.join("reports").join(format!("{}.json", run.id));
+    blocking(move || {
+        let Some(destination) = app.dialog().file().set_file_name("playwright-report.json")
+            .add_filter("JSON report", &["json"]).blocking_save_file()
+        else { return Ok(false); };
+        let destination = destination.into_path().map_err(error)?;
+        let parent = destination.parent().ok_or("Choose a destination folder.")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+        crate::local_process::copy_report(&path, &mut file)?;
+        file.persist_noclobber(destination).map_err(|cause| format!("Could not save report: {cause}"))?;
+        Ok(true)
+    }).await
+}
+
+#[tauri::command]
 pub fn run_events(
     state: State<AppState>,
     workspace_id: String,
@@ -453,7 +569,7 @@ pub async fn create_release(
     state: State<'_, AppState>,
     workspace_id: String,
     name: String,
-    pins: Vec<Pin>,
+    pins: Vec<PinInput>,
     require_tests: bool,
 ) -> Result<Release> {
     let store = state.store.clone();
@@ -476,14 +592,22 @@ pub async fn approve_release(
     workspace_id: String,
     release_id: String,
     step: String,
-    evidence: String,
     confirmed: bool,
 ) -> Result<()> {
     if !confirmed {
         return Err("Confirm the release step before saving it.".into());
     }
     let store = state.store.clone();
-    blocking(move || release::approve(&store, &workspace_id, &release_id, &step, &evidence)).await
+    blocking(move || release::approve(&store, &workspace_id, &release_id, &step)).await
+}
+
+#[tauri::command]
+pub fn release_events(
+    state: State<AppState>,
+    workspace_id: String,
+    release_id: String,
+) -> Result<Vec<ReleaseEvent>> {
+    state.store.release_events(&workspace_id, &release_id)
 }
 
 #[tauri::command]

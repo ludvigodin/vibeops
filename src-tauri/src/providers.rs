@@ -105,6 +105,7 @@ impl Adapter {
             report_dir: None,
             acp: Some(acp::Session::new(cwd_text.to_owned(), prompt)),
             test_commit: None,
+            test_profile: None,
         })
     }
 
@@ -226,6 +227,7 @@ impl Adapter {
             report_dir: None,
             acp: None,
             test_commit: None,
+            test_profile: None,
         })
     }
 

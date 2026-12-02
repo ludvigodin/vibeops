@@ -121,8 +121,49 @@ UPDATE ci_dispatches SET remote_run_id=CAST(substr(detail,length('GitHub accepte
 PRAGMA user_version=5;
 ";
 
+const TASK_SCHEMA: &str = "
+ALTER TABLE tasks ADD COLUMN acceptance TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN assigned_provider TEXT;
+ALTER TABLE tasks ADD COLUMN assigned_folder_id TEXT REFERENCES folders(id);
+CREATE TABLE task_dependencies (
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    dependency_id TEXT NOT NULL REFERENCES tasks(id),
+    PRIMARY KEY(task_id, dependency_id),
+    CHECK (task_id <> dependency_id)
+);
+PRAGMA user_version=6;
+";
+
+const CANDIDATE_SCHEMA: &str = "
+ALTER TABLE release_pins ADD COLUMN version TEXT NOT NULL DEFAULT '';
+ALTER TABLE release_pins ADD COLUMN migration_version TEXT NOT NULL DEFAULT '';
+ALTER TABLE release_pins ADD COLUMN test_profile TEXT;
+ALTER TABLE ci_dispatches ADD COLUMN promote INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ci_dispatches ADD COLUMN staging_result TEXT;
+ALTER TABLE ci_dispatches ADD COLUMN production_result TEXT;
+CREATE UNIQUE INDEX ci_single_promotion ON ci_dispatches(release_id)
+    WHERE promote=1 AND status IN ('submitting','accepted','unknown');
+CREATE TABLE release_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    release_id TEXT NOT NULL REFERENCES releases(id),
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+PRAGMA user_version=7;
+";
+
 const DISPATCH_FIELDS: &str = "ci_dispatches.id,provider,target,workflow,workflow_ref,
-    ci_dispatches.status,ci_dispatches.created_at,detail,remote_run_id,remote_status,remote_conclusion,remote_updated_at";
+    ci_dispatches.status,ci_dispatches.created_at,detail,remote_run_id,remote_status,remote_conclusion,
+    remote_updated_at,promote,staging_result,production_result";
+
+fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(index)?.map(|value| {
+        serde_json::from_str(&value).map_err(|cause| {
+            rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(cause))
+        })
+    }).transpose()
+}
 
 fn dispatch(row: &Row<'_>) -> rusqlite::Result<Dispatch> {
     let remote_run_id: Option<i64> = row.get(8)?;
@@ -148,6 +189,9 @@ fn dispatch(row: &Row<'_>) -> rusqlite::Result<Dispatch> {
         detail: row.get(7)?,
         remote_run_id,
         remote_run,
+        promote: row.get(12)?,
+        staging: json_column(row, 13)?,
+        production: json_column(row, 14)?,
     })
 }
 
@@ -171,6 +215,29 @@ fn workspace(row: &Row<'_>) -> rusqlite::Result<Workspace> {
         name: row.get(1)?,
         kind: row.get(2)?,
     })
+}
+
+fn task(row: &Row<'_>) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: row.get(0)?,
+        plan_id: row.get(1)?,
+        title: row.get(2)?,
+        markdown: row.get(3)?,
+        status: row.get(4)?,
+        details: TaskDetails {
+            acceptance: row.get(5)?,
+            assigned_provider: row.get(6)?,
+            assigned_folder_id: row.get(7)?,
+            dependencies: Vec::new(),
+        },
+    })
+}
+
+fn task_dependencies(db: &Connection, item: &mut Task) -> Result<()> {
+    item.details.dependencies = rows(db,
+        "SELECT dependency_id FROM task_dependencies WHERE task_id=? ORDER BY dependency_id",
+        [&item.id], |row| row.get(0))?;
+    Ok(())
 }
 
 fn folder(row: &Row<'_>) -> rusqlite::Result<Folder> {
@@ -241,12 +308,16 @@ fn release(row: &Row<'_>) -> rusqlite::Result<Release> {
 fn pins(db: &Connection, release_id: &str) -> Result<Vec<Pin>> {
     rows(
         db,
-        "SELECT folder_id,commit_hash FROM release_pins WHERE release_id=? ORDER BY folder_id",
+        "SELECT folder_id,commit_hash,version,migration_version,test_profile
+         FROM release_pins WHERE release_id=? ORDER BY folder_id",
         [release_id],
         |row| {
             Ok(Pin {
                 folder_id: row.get(0)?,
                 commit: row.get(1)?,
+                version: row.get(2)?,
+                migration_version: row.get(3)?,
+                test_profile: json_column(row, 4)?,
             })
         },
     )
@@ -267,6 +338,8 @@ impl Store {
             CI_SCHEMA,
             RELEASE_GATE_SCHEMA,
             CI_STATUS_SCHEMA,
+            TASK_SCHEMA,
+            CANDIDATE_SCHEMA,
         ];
         if version as usize > migrations.len() {
             return Err(format!("Unsupported VibeOps database version {version}."));
@@ -299,6 +372,11 @@ impl Store {
             for item in &mut releases {
                 item.pins = pins(db, &item.id)?;
             }
+            let mut tasks = rows(db, "SELECT id,plan_id,title,markdown,status,acceptance,
+                assigned_provider,assigned_folder_id FROM tasks ORDER BY rowid", [], task)?;
+            for item in &mut tasks {
+                task_dependencies(db, item)?;
+            }
             Ok(Snapshot {
                 workspaces: rows(db, "SELECT id,name,kind FROM workspaces ORDER BY lower(name),id", [], workspace)?,
                 projects: rows(db, "SELECT id,workspace_id,name FROM projects ORDER BY lower(name),id", [], |row| {
@@ -309,10 +387,7 @@ impl Store {
                     Ok(Plan { id: row.get(0)?, workspace_id: row.get(1)?, title: row.get(2)?,
                               markdown: row.get(3)?, status: row.get(4)? })
                 })?,
-                tasks: rows(db, "SELECT id,plan_id,title,markdown,status FROM tasks ORDER BY rowid", [], |row| {
-                    Ok(Task { id: row.get(0)?, plan_id: row.get(1)?, title: row.get(2)?,
-                              markdown: row.get(3)?, status: row.get(4)? })
-                })?,
+                tasks,
                 worktrees: rows(db, "SELECT id,folder_id,path,commit_hash,created_at FROM worktrees ORDER BY created_at DESC", [], |row| {
                     Ok(Worktree { id: row.get(0)?, folder_id: row.get(1)?, path: row.get(2)?,
                                   commit: row.get(3)?, created_at: row.get(4)? })
@@ -428,64 +503,91 @@ impl Store {
         workspace_id: &str,
         plan_id: &str,
         task_id: Option<String>,
-        title: String,
-        markdown: String,
-        status: String,
+        fields: [String; 3],
+        details: TaskDetails,
     ) -> Result<String> {
+        let [title, markdown, status] = fields;
         let title = required(&title, "Task title", 150)?;
         validate_entry(&markdown, &status)?;
+        if details.acceptance.len() > 32_000 || details.dependencies.len() > 100 {
+            return Err("Use up to 32,000 bytes of acceptance criteria and 100 dependencies.".into());
+        }
+        if let Some(provider) = &details.assigned_provider {
+            crate::providers::Adapter::from_id(provider)?;
+        }
+        if let Some(folder) = &details.assigned_folder_id {
+            self.folder(workspace_id, folder)?;
+        }
         self.with(|db| {
-            let belongs = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM plans WHERE id=? AND workspace_id=?)",
-                    params![plan_id, workspace_id],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(error)?;
+            let tx = db.transaction().map_err(error)?;
+            let belongs: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM plans WHERE id=? AND workspace_id=?)",
+                params![plan_id, workspace_id],
+                |row| row.get(0),
+            ).map_err(error)?;
             if !belongs {
                 return Err("Plan does not belong to this workspace.".into());
             }
-            if let Some(task_id) = task_id {
-                let changed = db
-                    .execute(
-                        "UPDATE tasks SET title=?,markdown=?,status=? WHERE id=? AND plan_id=?",
-                        params![title, markdown, status, task_id, plan_id],
-                    )
-                    .map_err(error)?;
+            let task_id = if let Some(task_id) = task_id {
+                let changed = tx.execute(
+                    "UPDATE tasks SET title=?,markdown=?,status=?,acceptance=?,assigned_provider=?,assigned_folder_id=?
+                     WHERE id=? AND plan_id=?",
+                    params![title,markdown,status,details.acceptance,details.assigned_provider,details.assigned_folder_id,task_id,plan_id],
+                ).map_err(error)?;
                 if changed == 0 {
                     return Err("Task does not belong to this plan.".into());
                 }
-                return Ok(task_id);
+                task_id
+            } else {
+                let task_id = id();
+                tx.execute(
+                    "INSERT INTO tasks (id,plan_id,title,markdown,status,acceptance,assigned_provider,assigned_folder_id)
+                     VALUES (?,?,?,?,?,?,?,?)",
+                    params![task_id,plan_id,title,markdown,status,details.acceptance,details.assigned_provider,details.assigned_folder_id],
+                ).map_err(error)?;
+                task_id
+            };
+            tx.execute("DELETE FROM task_dependencies WHERE task_id=?", [&task_id]).map_err(error)?;
+            for dependency in details.dependencies {
+                let valid: bool = tx.query_row(
+                    "WITH RECURSIVE ancestors(id) AS (
+                        SELECT ?1 UNION SELECT dependency_id FROM task_dependencies JOIN ancestors
+                            ON task_dependencies.task_id=ancestors.id
+                     )
+                     SELECT EXISTS(SELECT 1 FROM tasks JOIN plans ON plans.id=tasks.plan_id
+                        WHERE tasks.id=?1 AND plans.workspace_id=?2)
+                        AND NOT EXISTS(SELECT 1 FROM ancestors WHERE id=?3)",
+                    params![dependency, workspace_id, task_id],
+                    |row| row.get(0),
+                ).map_err(error)?;
+                if !valid {
+                    return Err("Dependencies must belong to this workspace and cannot form a cycle.".into());
+                }
+                tx.execute("INSERT INTO task_dependencies VALUES (?,?) ON CONFLICT DO NOTHING",
+                    params![task_id, dependency]).map_err(error)?;
             }
-            let task_id = id();
-            db.execute(
-                "INSERT INTO tasks VALUES (?,?,?,?,?)",
-                params![task_id, plan_id, title, markdown, status],
-            )
-            .map_err(error)?;
+            tx.commit().map_err(error)?;
             Ok(task_id)
         })
     }
 
-    pub fn task(&self, workspace_id: &str, task_id: &str) -> Result<Task> {
+    pub fn task_for_launch(&self, workspace_id: &str, task_id: &str) -> Result<Task> {
         self.with(|db| {
-            db.query_row(
-                "SELECT tasks.id,plan_id,tasks.title,tasks.markdown,tasks.status FROM tasks
-             JOIN plans ON plans.id=tasks.plan_id WHERE tasks.id=? AND plans.workspace_id=?",
-                params![task_id, workspace_id],
-                |row| {
-                    Ok(Task {
-                        id: row.get(0)?,
-                        plan_id: row.get(1)?,
-                        title: row.get(2)?,
-                        markdown: row.get(3)?,
-                        status: row.get(4)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(error)?
-            .ok_or_else(|| "Task does not belong to this workspace.".into())
+            let mut item = db.query_row(
+                "SELECT tasks.id,plan_id,tasks.title,tasks.markdown,tasks.status,acceptance,
+                    assigned_provider,assigned_folder_id FROM tasks
+                 JOIN plans ON plans.id=tasks.plan_id WHERE tasks.id=? AND plans.workspace_id=?",
+                params![task_id, workspace_id], task,
+            ).optional().map_err(error)?.ok_or("Task does not belong to this workspace.")?;
+            task_dependencies(db, &mut item)?;
+            let blocked: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_dependencies JOIN tasks ON tasks.id=dependency_id
+                    WHERE task_id=? AND tasks.status<>'done')", [task_id], |row| row.get(0),
+            ).map_err(error)?;
+            if blocked {
+                return Err("Complete the task's dependencies before launching an agent.".into());
+            }
+            Ok(item)
         })
     }
 
@@ -506,50 +608,24 @@ impl Store {
         })
     }
 
-    pub fn worktrees_for_commit(&self, folder_id: &str, commit: &str) -> Result<Vec<Worktree>> {
+    pub fn remove_worktree(&self, worktree_id: &str, remove: impl FnOnce() -> Result<()>) -> Result<()> {
         self.with(|db| {
-            rows(
-                db,
-                "SELECT id,folder_id,path,commit_hash,created_at FROM worktrees
-                WHERE folder_id=? AND commit_hash=? ORDER BY created_at DESC",
-                params![folder_id, commit],
-                |row| {
-                    Ok(Worktree {
-                        id: row.get(0)?,
-                        folder_id: row.get(1)?,
-                        path: row.get(2)?,
-                        commit: row.get(3)?,
-                        created_at: row.get(4)?,
-                    })
-                },
-            )
-        })
-    }
-
-    pub fn worktree_in_use(&self, worktree_id: &str) -> Result<bool> {
-        self.with(|db| {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE worktree_id=?)",
+            let tx = db.transaction().map_err(error)?;
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE worktree_id=? AND status='running')",
                 [worktree_id],
                 |row| row.get(0),
-            )
-            .map_err(error)
-        })
-    }
-
-    pub fn delete_worktree(&self, worktree_id: &str) -> Result<()> {
-        self.with(|db| {
-            let changed = db
-                .execute(
-                    "DELETE FROM worktrees WHERE id=? AND NOT EXISTS (
-                        SELECT 1 FROM runs WHERE worktree_id=worktrees.id)",
-                    [worktree_id],
-                )
-                .map_err(error)?;
-            if changed == 0 {
-                return Err("Worktree is still referenced by a run.".into());
+            ).map_err(error)?;
+            if busy {
+                return Err("Stop active runs using this worktree before removing it.".into());
             }
-            Ok(())
+            tx.execute("UPDATE runs SET worktree_id=NULL WHERE worktree_id=?", [worktree_id])
+                .map_err(error)?;
+            if tx.execute("DELETE FROM worktrees WHERE id=?", [worktree_id]).map_err(error)? == 0 {
+                return Err("This worktree was already removed.".into());
+            }
+            remove()?;
+            tx.commit().map_err(error)
         })
     }
 
@@ -790,11 +866,14 @@ impl Store {
             }
             for pin in &item.pins {
                 tx.execute(
-                    "INSERT INTO release_pins VALUES (?,?,?,?)",
-                    params![item.id, item.workspace_id, pin.folder_id, pin.commit],
+                    "INSERT INTO release_pins (release_id,workspace_id,folder_id,commit_hash,version,migration_version,test_profile)
+                     VALUES (?,?,?,?,?,?,?)",
+                    params![item.id, item.workspace_id, pin.folder_id, pin.commit, pin.version, pin.migration_version,
+                        pin.test_profile.as_ref().map(serde_json::to_string).transpose().map_err(error)?],
                 )
                 .map_err(error)?;
             }
+            release_event(&tx, &item.id, "candidate_created", &item.name)?;
             tx.commit().map_err(error)
         })
     }
@@ -822,10 +901,15 @@ impl Store {
         }
         self.with(|db| {
             let mut query = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM runs WHERE workspace_id=? AND folder_id=?
-                AND kind='test' AND status='succeeded' AND json_extract(report,'$.verifiedCommit')=?)").map_err(error)?;
+                AND kind='test' AND status='succeeded' AND json_extract(report,'$.verifiedCommit')=?
+                AND json_extract(report,'$.profile')=? AND json_extract(report,'$.passed')>0
+                AND json_extract(report,'$.failed')=0 AND json_extract(report,'$.flaky')=0
+                AND json_extract(report,'$.reportSaved')=1)").map_err(error)?;
             let mut missing = Vec::new();
             for pin in &release.pins {
-                let verified = query.query_row(params![release.workspace_id,pin.folder_id,pin.commit],
+                let Some(profile) = pin.test_profile.as_ref() else { missing.push(pin.clone()); continue; };
+                let profile_json = serde_json::to_string(profile).map_err(error)?;
+                let verified = query.query_row(params![release.workspace_id,pin.folder_id,pin.commit,profile_json],
                     |row| row.get::<_, bool>(0)).map_err(error)?;
                 if !verified { missing.push(pin.clone()); }
             }
@@ -876,13 +960,53 @@ impl Store {
             params![run.status,run.conclusion,run.updated_at,dispatch_id,run.id,run.updated_at]).map(|_| ()).map_err(error))
     }
 
+    pub fn reconcile_workflow_run(&self, dispatch_id: &str, run_id: i64) -> Result<()> {
+        self.with(|db| {
+            db.execute("UPDATE ci_dispatches SET status='accepted',remote_run_id=?,detail='GitHub run matched the dispatch ID.'
+                WHERE id=? AND status IN ('accepted','unknown') AND remote_run_id IS NULL",
+                params![run_id,dispatch_id]).map_err(error)?;
+            Ok(())
+        })
+    }
+
+    pub fn save_deployment(
+        &self, release_id: &str, evidence: &DeploymentEvidence, production: bool,
+    ) -> Result<()> {
+        let payload = serde_json::to_string(evidence).map_err(error)?;
+        let (column, event) = if production {
+            ("production_result", "production_verified")
+        } else {
+            ("staging_result", "staging_verified")
+        };
+        self.with(|db| {
+            let tx = db.transaction().map_err(error)?;
+            let changed = tx.execute(&format!("UPDATE ci_dispatches SET {column}=?
+                WHERE id=? AND release_id=? AND status='accepted' AND remote_run_id=? AND {column} IS NULL"),
+                params![payload,evidence.dispatch_id,release_id,evidence.run_id]).map_err(error)?;
+            if changed > 0 {
+                release_event(&tx, release_id, event, &format!("GitHub deployment {} · run {}", evidence.deployment_id, evidence.run_id))?;
+            }
+            tx.commit().map_err(error)
+        })
+    }
+
+    pub fn release_events(&self, workspace_id: &str, release_id: &str) -> Result<Vec<ReleaseEvent>> {
+        self.release(workspace_id, release_id)?;
+        self.with(|db| rows(db, "SELECT sequence,kind,detail,created_at FROM release_events
+            WHERE release_id=? ORDER BY sequence DESC", [release_id], |row| Ok(ReleaseEvent {
+                sequence: row.get(0)?, kind: row.get(1)?, detail: row.get(2)?, created_at: row.get(3)?,
+            })))
+    }
+
     pub fn reserve_dispatch(&self, release_id: &str, item: &Dispatch) -> Result<()> {
         self.with(|db| {
-            let inserted = db.execute("INSERT INTO ci_dispatches (id,release_id,provider,target,workflow,workflow_ref,status,created_at)
-                VALUES (?,?,?,?,?,?,'submitting',?) ON CONFLICT DO NOTHING",
-                params![item.id,release_id,item.provider,item.target,item.workflow,item.workflow_ref,item.created_at]).map_err(error)?;
+            let tx = db.transaction().map_err(error)?;
+            let inserted = tx.execute("INSERT INTO ci_dispatches (id,release_id,provider,target,workflow,workflow_ref,status,created_at,promote)
+                VALUES (?,?,?,?,?,?,'submitting',?,?) ON CONFLICT DO NOTHING",
+                params![item.id,release_id,item.provider,item.target,item.workflow,item.workflow_ref,item.created_at,item.promote]).map_err(error)?;
             if inserted == 0 { return Err("This staging request is already in progress, accepted, or awaiting confirmation. Check GitHub Actions.".into()); }
-            Ok(())
+            release_event(&tx, release_id, "dispatch_requested", &format!("{} · {} · {}", item.workflow, item.workflow_ref, item.target))?;
+            tx.commit().map_err(error)
         })
     }
 
@@ -894,12 +1018,17 @@ impl Store {
         remote_run_id: Option<i64>,
     ) -> Result<()> {
         self.with(|db| {
-            db.execute(
+            let tx = db.transaction().map_err(error)?;
+            let changed = tx.execute(
                 "UPDATE ci_dispatches SET status=?,detail=?,remote_run_id=? WHERE id=? AND status='submitting'",
                 params![status, detail, remote_run_id, dispatch_id],
-            )
-            .map(|_| ())
-            .map_err(error)
+            ).map_err(error)?;
+            if changed > 0 {
+                let release_id: String = tx.query_row("SELECT release_id FROM ci_dispatches WHERE id=?",
+                    [dispatch_id], |row| row.get(0)).map_err(error)?;
+                release_event(&tx, &release_id, status, detail)?;
+            }
+            tx.commit().map_err(error)
         })
     }
 
@@ -908,19 +1037,15 @@ impl Store {
         workspace_id: &str,
         release_id: &str,
         step: &str,
-        evidence: &str,
     ) -> Result<()> {
-        let (sql, value) = match step {
-            "staging" => ("UPDATE releases SET staging_approved_at=? WHERE id=? AND workspace_id=? AND staging_approved_at IS NULL", now()),
-            "evidence" => ("UPDATE releases SET staging_evidence=? WHERE id=? AND workspace_id=?
-                AND staging_approved_at IS NOT NULL AND production_approved_at IS NULL", required(evidence, "Staging verification evidence", 2000)?),
-            "production" => ("UPDATE releases SET production_approved_at=? WHERE id=? AND workspace_id=?
-                AND staging_evidence IS NOT NULL AND production_approved_at IS NULL", now()),
-            _ => return Err("Unknown release approval step.".into()),
-        };
+        if step != "staging" {
+            return Err("Approve production in the protected GitHub environment using the staging evidence from that workflow.".into());
+        }
         self.with(|db| {
-            if db
-                .execute(sql, params![value, release_id, workspace_id])
+            let tx = db.transaction().map_err(error)?;
+            if tx
+                .execute("UPDATE releases SET staging_approved_at=? WHERE id=? AND workspace_id=? AND staging_approved_at IS NULL",
+                    params![now(), release_id, workspace_id])
                 .map_err(error)?
                 == 0
             {
@@ -928,9 +1053,16 @@ impl Store {
                     "This release step is unavailable or has already been completed.".into(),
                 );
             }
-            Ok(())
+            release_event(&tx, release_id, "staging_approved", "Local staging approval")?;
+            tx.commit().map_err(error)
         })
     }
+}
+
+fn release_event(db: &Connection, release_id: &str, kind: &str, detail: &str) -> Result<()> {
+    db.execute("INSERT INTO release_events (release_id,kind,detail,created_at) VALUES (?,?,?,?)",
+        params![release_id,kind,detail,now()]).map_err(error)?;
+    Ok(())
 }
 
 fn validate_entry(markdown: &str, status: &str) -> Result<()> {

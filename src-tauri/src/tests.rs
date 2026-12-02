@@ -291,6 +291,8 @@ fn releases_pin_commits_and_require_ordered_local_approvals() {
         skipped: 0,
         duration_ms: 21,
         verified_commit: Some(command(&path, &["rev-parse", "HEAD"])),
+        profile: None,
+        report_saved: false,
     };
     store
         .finish_run(&run.id, "succeeded", Some(0), Some(report.clone()))
@@ -391,6 +393,7 @@ fn supervises_processes_streams_events_and_cancels_their_group() {
                 report_dir: Some(report_dir),
                 acp: None,
                 test_commit: None,
+                test_profile: None,
             },
             Arc::new(move |event| events.lock().unwrap().push(event)),
         )
@@ -423,6 +426,7 @@ fn supervises_processes_streams_events_and_cancels_their_group() {
                 report_dir: None,
                 acp: None,
                 test_commit: None,
+                test_profile: None,
             },
             Arc::new(|_| {}),
         )
@@ -579,6 +583,7 @@ fn acp_process_negotiates_and_streams_through_the_shared_supervisor() {
                     "Read-only fixture".into(),
                 )),
                 test_commit: None,
+                test_profile: None,
             },
             Arc::new(|_| {}),
         )
@@ -705,6 +710,9 @@ fn staging_request_is_pinned_and_an_uncertain_dispatch_cannot_be_duplicated() {
         detail: None,
         remote_run_id: None,
         remote_run: None,
+        promote: false,
+        staging: None,
+        production: None,
     };
     let rejected = ci::submit(&store, &release.id, pending.clone(), || {
         ci::Outcome::Rejected(422)

@@ -47,6 +47,7 @@ pub fn prepare(data: &Path, cwd: &Path, profile: &TestProfile) -> Result<Launch>
         report_dir: Some(dir),
         acp: None,
         test_commit: git::clean_commit(cwd),
+        test_profile: Some(profile.clone()),
     })
 }
 
