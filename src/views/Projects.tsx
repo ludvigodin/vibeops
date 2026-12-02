@@ -1,0 +1,214 @@
+import { open } from '@tauri-apps/plugin-dialog';
+import { ArrowDownToLine, ArrowLeft, ChevronRight, FileDiff, FolderGit2, FolderOpen, GitBranch, GitMerge, Plus, RefreshCw, Terminal } from 'lucide-react';
+import { useEffect, useId, useState } from 'react';
+import { api, type Folder, type GitStatus, type GitText, type MergePreview, type Project, type Worktree } from '../api';
+import { Badge, Empty, ErrorBox, Field, Header, Modal, short, useAction } from '../ui';
+
+export function Projects({ workspaceId, projects, folders, worktrees, checkout, refresh }: {
+  workspaceId: string; projects: Project[]; folders: Folder[]; worktrees: Worktree[];
+  checkout?: { folderId: string; worktreeId: string }; refresh: () => Promise<void>;
+}) {
+  const [dialog, setDialog] = useState<'project' | Project>();
+  const [selected, setSelected] = useState(() => folders.find(folder => folder.id === checkout?.folderId));
+  if (selected) return <Repository key={selected.id} folder={selected}
+    worktrees={worktrees.filter(tree => tree.folderId === selected.id)} initialWorktreeId={checkout?.folderId === selected.id ? checkout.worktreeId : undefined} back={() => setSelected(undefined)} refresh={refresh} />;
+
+  return <>
+    <Header title="Projects" description="Connect existing repositories and folders to this workspace."
+      actions={<button type="button" className="button primary" onClick={() => setDialog('project')}><Plus size={17} />New project</button>} />
+    {!projects.length
+      ? <section className="panel"><Empty icon={FolderOpen} title="Add your first project" description="A project can contain multiple Git repositories and ordinary folders."
+        action={<button type="button" className="button secondary" onClick={() => setDialog('project')}><Plus size={16} />Create project</button>} /></section>
+      : <div className="stack">{projects.map(project => {
+        const entries = folders.filter(folder => folder.projectId === project.id);
+        return <section className="panel" key={project.id}>
+          <div className="panel-heading"><h2><FolderOpen size={18} />{project.name}</h2>
+            <button type="button" className="button secondary small-button" onClick={() => setDialog(project)}><Plus size={16} />Add folder</button>
+          </div>
+          {!entries.length ? <p className="row-note">No folders registered.</p> : entries.map(folder => {
+            const contents = <><span className={`tile small ${folder.isGit ? 'violet' : 'blue'}`}>{folder.isGit ? <FolderGit2 size={17} /> : <FolderOpen size={17} />}</span>
+              <span className="row-label"><strong>{folder.name}</strong><small className="mono path">{folder.path}</small></span>
+              <span className="tag">{folder.isGit ? 'Git repository' : 'Folder'}</span>{folder.isGit && <ChevronRight size={16} />}</>;
+            return folder.isGit
+              ? <button type="button" className="list-row row-button" key={folder.id} onClick={() => setSelected(folder)}>{contents}</button>
+              : <div className="list-row" key={folder.id}>{contents}</div>;
+          })}
+        </section>;
+      })}</div>}
+    {dialog === 'project' && <ProjectForm workspaceId={workspaceId} close={() => setDialog(undefined)}
+      saved={async project => { await refresh(); setDialog(project); }} />}
+    {dialog && dialog !== 'project' && <FolderForm project={dialog} close={() => setDialog(undefined)}
+      saved={async () => { await refresh(); setDialog(undefined); }} />}
+  </>;
+}
+
+function ProjectForm({ workspaceId, close, saved }: { workspaceId: string; close: () => void; saved: (project: Project) => Promise<void> }) {
+  const [name, setName] = useState('');
+  const action = useAction();
+  return <Modal title="New project" submit="Create project" onClose={close} busy={action.busy} error={action.error}
+    onSubmit={() => void action.run(async () => saved(await api.project(workspaceId, name)))}>
+    <Field label="Project name"><input required value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Customer portal" maxLength={100} /></Field>
+  </Modal>;
+}
+
+function FolderForm({ project, close, saved }: { project: Project; close: () => void; saved: () => Promise<void> }) {
+  const [path, setPath] = useState('');
+  const [name, setName] = useState('');
+  const [pickerError, setPickerError] = useState('');
+  const action = useAction();
+  async function pick() {
+    setPickerError('');
+    try {
+      const result = await open({ title: 'Choose a project folder', directory: true, multiple: false });
+      if (result) setPath(result);
+    } catch (cause) { setPickerError(String(cause)); }
+  }
+  return <Modal title={`Add folder to ${project.name}`} submit="Register folder" onClose={close} busy={action.busy}
+    error={action.error || pickerError} onSubmit={() => void action.run(async () => {
+      await api.folder(project.workspaceId, project.id, path, name); await saved();
+    })}>
+    <Field label="Folder path" hint="Use an absolute path. Git repositories are detected at their root."
+      action={<button type="button" className="button secondary" onClick={() => void pick()}><FolderOpen size={16} />Browse</button>}>
+      <input required value={path} onChange={event => setPath(event.target.value)} placeholder="/Users/you/projects/repo" />
+    </Field>
+    <Field label="Display name (optional)"><input value={name} onChange={event => setName(event.target.value)} maxLength={150} /></Field>
+  </Modal>;
+}
+
+function Repository({ folder, worktrees, initialWorktreeId, back, refresh }: {
+  folder: Folder; worktrees: Worktree[]; initialWorktreeId?: string; back: () => void; refresh: () => Promise<void>;
+}) {
+  const [worktreeId, setWorktreeId] = useState(initialWorktreeId ?? '');
+  const activeTree = worktrees.find(tree => tree.id === worktreeId);
+  return <>
+    <button type="button" className="text-button back" onClick={back}><ArrowLeft size={16} />Projects</button>
+    <Header title={folder.name} description={<code className="header-path">{activeTree?.path ?? folder.path}</code>} />
+    {worktrees.length > 0 && <section className="checkout-selector">
+      <Field label="Checkout to inspect">
+        <select value={worktreeId} onChange={event => setWorktreeId(event.target.value)}>
+          <option value="">Registered checkout</option>
+          {worktrees.map(tree => <option key={tree.id} value={tree.id}>Worktree · {short(tree.commit)} · {tree.id.slice(0, 6)}</option>)}
+          {worktreeId && !activeTree && <option value={worktreeId}>Unavailable worktree</option>}
+        </select>
+      </Field>
+    </section>}
+    <Checkout key={worktreeId} folder={folder} worktreeId={worktreeId || null}
+      worktrees={worktrees} inspect={setWorktreeId} refresh={refresh} />
+  </>;
+}
+
+function Checkout({ folder, worktreeId, worktrees, inspect, refresh }: {
+  folder: Folder; worktreeId: string | null; worktrees: Worktree[]; inspect: (id: string) => void; refresh: () => Promise<void>;
+}) {
+  const [status, setStatus] = useState<GitStatus>();
+  const [loadError, setLoadError] = useState('');
+  const [remote, setRemote] = useState('');
+  const [mode, setMode] = useState('working');
+  const [base, setBase] = useState('HEAD');
+  const [incoming, setIncoming] = useState('');
+  const [reference, setRef] = useState('HEAD');
+  const [diff, setDiff] = useState<GitText>();
+  const [preview, setPreview] = useState<MergePreview>();
+  const [note, setNote] = useState('');
+  const action = useAction();
+  const branchList = useId();
+  const { workspaceId, id } = folder;
+
+  useEffect(() => {
+    let current = true;
+    api.gitStatus(workspaceId, id, worktreeId).then(value => {
+      if (current) { setStatus(value); setRemote(value.remotes[0] ?? ''); }
+    }, cause => { if (current) setLoadError(String(cause)); });
+    return () => { current = false; };
+  }, [workspaceId, id, worktreeId]);
+
+  async function reload() {
+    const value = await api.gitStatus(workspaceId, id, worktreeId);
+    setStatus(value);
+    setLoadError('');
+    setRemote(old => value.remotes.includes(old) ? old : value.remotes[0] ?? '');
+  }
+
+  return <>
+    <ErrorBox message={action.error || loadError} />
+    {note && <p className="feedback success" role="status">{note}</p>}
+    {!status && (loadError
+      ? <button type="button" className="button secondary" disabled={action.busy} onClick={() => void action.run(reload)}><RefreshCw size={16} />Retry status</button>
+      : <p className="muted-text" role="status">Reading local Git status…</p>)}
+    {status && <>
+      <section className="panel">
+        <div className="panel-heading"><h2><GitBranch size={18} />Working tree</h2><div className="actions">
+          <Badge status={status.changes.length ? 'in_progress' : 'ready'} label={status.changes.length ? `${status.changes.length} changes` : 'Clean'} />
+          <button type="button" className="button secondary small-button" disabled={action.busy} onClick={() => void action.run(reload)}><RefreshCw size={14} />Refresh status</button>
+        </div></div>
+        <div className="panel-body stack">
+          <div className="git-summary">
+            <div><small>Branch</small><strong>{status.branch}</strong></div>
+            <div><small>Commit</small><code title={status.commit ?? undefined}>{status.commit ? short(status.commit) : 'No commits yet'}</code></div>
+            <div><small>Upstream</small><strong>{status.upstream ? `${status.upstream} · ↑${status.ahead} ↓${status.behind}` : 'None configured'}</strong></div>
+          </div>
+          {!worktreeId && !!status.remotes.length && <div className="inline-form">
+            <Field label="Remote"><select value={remote} onChange={event => setRemote(event.target.value)}>{status.remotes.map(name => <option key={name}>{name}</option>)}</select></Field>
+            <button type="button" className="button secondary" disabled={action.busy || !remote} onClick={() => void action.run(async () => {
+              setNote(''); await api.fetch(workspaceId, id, remote); setNote(`Fetched branches from ${remote}.`); await reload();
+            })}><ArrowDownToLine size={16} />Fetch remote</button>
+          </div>}
+          {!!status.changes.length && <details open><summary>Changed files</summary>
+            <ul className="file-list">{status.changes.map(change => <li key={change.path}>
+              <code>{change.code}</code><span>{change.originalPath ? `${change.originalPath} → ` : ''}{change.path}</span>
+            </li>)}</ul>
+          </details>}
+          <details><summary>Local and remote branches ({status.branches.length})</summary>
+            <ul className="file-list">{status.branches.map(branch => <li key={branch}>{branch}</li>)}</ul>
+          </details>
+        </div>
+      </section>
+      <datalist id={branchList}>{status.branches.map(branch => <option key={branch} value={branch} />)}</datalist>
+      <div className="dashboard-grid equal spaced">
+        <section className="panel">
+          <div className="panel-heading"><h2><FileDiff size={18} />Diff & merge preview</h2></div>
+          <div className="panel-body stack">
+            <div className="form-grid">
+              <Field label="Base revision"><input disabled={action.busy} value={base} list={branchList} onChange={event => { setBase(event.target.value); setPreview(undefined); setDiff(undefined); }} /></Field>
+              <Field label="Incoming revision"><input disabled={action.busy} value={incoming} list={branchList} placeholder="branch or commit" onChange={event => { setIncoming(event.target.value); setPreview(undefined); setDiff(undefined); }} /></Field>
+            </div>
+            <div className="inline-form">
+              <Field label="Diff source"><select disabled={action.busy} value={mode} onChange={event => { setMode(event.target.value); setDiff(undefined); }}>
+                <option value="working">Working changes</option><option value="staged">Staged changes</option><option value="compare">Compare revisions</option>
+              </select></Field>
+              <button type="button" className="button secondary" disabled={action.busy || (mode === 'compare' && (!base || !incoming))}
+                onClick={() => void action.run(async () => { setDiff(undefined); setDiff(await api.gitDiff(workspaceId, id, { mode, base, incoming, worktreeId })); })}>Show diff</button>
+            </div>
+            <button type="button" className="button secondary" disabled={action.busy || !base || !incoming} onClick={() => void action.run(async () => {
+              setPreview(undefined); setPreview(await api.merge(workspaceId, id, base, incoming, worktreeId));
+            })}><GitMerge size={16} />Preview merge</button>
+            {preview && <div className="feedback">
+              <div><Badge status={preview.clean ? 'ready' : 'blocked'} label={preview.clean ? 'No merge conflicts' : 'Merge conflicts'} />
+                <p><code>{short(preview.base)} ← {short(preview.incoming)}</code></p>{preview.text && <pre>{preview.text}</pre>}</div>
+            </div>}
+          </div>
+        </section>
+        <section className="panel">
+          <div className="panel-heading"><h2><Terminal size={18} />Worktrees</h2></div>
+          <div className="panel-body stack">
+            <p className="muted-text">Create a detached checkout for experiments and local runs.</p>
+            <div className="inline-form">
+              <Field label="Revision"><input value={reference} list={branchList} onChange={event => setRef(event.target.value)} /></Field>
+              <button type="button" className="button secondary" disabled={action.busy || !reference || !status.commit} onClick={() => void action.run(async () => {
+                const tree = await api.worktree(workspaceId, id, reference); await refresh(); inspect(tree.id);
+              })}><Plus size={16} />Create worktree</button>
+            </div>
+            {worktrees.map(tree => <button type="button" key={tree.id} className="list-row row-button inset" disabled={worktreeId === tree.id}
+              onClick={() => inspect(tree.id)}>
+              <span className="row-label"><code>{short(tree.commit)}</code><small className="path">{tree.path}</small></span><ChevronRight size={16} />
+            </button>)}
+          </div>
+        </section>
+      </div>
+      {diff && <section className="panel spaced">
+        <div className="panel-heading"><h2><FileDiff size={18} />Diff output</h2>{diff.truncated && <span className="tag">Truncated</span>}</div>
+        <pre className="code-output">{diff.text || 'No tracked changes for this diff.'}</pre>
+      </section>}
+    </>}
+  </>;
+}

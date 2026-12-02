@@ -1,0 +1,941 @@
+use crate::{hooks::HookEvent, model::*};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+#[derive(Clone)]
+pub struct Store(Arc<Mutex<Connection>>);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub workspaces: Vec<Workspace>,
+    pub projects: Vec<Project>,
+    pub folders: Vec<Folder>,
+    pub plans: Vec<Plan>,
+    pub tasks: Vec<Task>,
+    pub worktrees: Vec<Worktree>,
+    pub profiles: Vec<TestProfile>,
+    pub runs: Vec<Run>,
+    pub releases: Vec<Release>,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE workspaces (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL
+);
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    name TEXT NOT NULL, UNIQUE(workspace_id, name), UNIQUE(id, workspace_id)
+);
+CREATE TABLE folders (
+    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    name TEXT NOT NULL, path TEXT NOT NULL, is_git INTEGER NOT NULL,
+    FOREIGN KEY(project_id, workspace_id) REFERENCES projects(id, workspace_id),
+    UNIQUE(project_id, path), UNIQUE(id, workspace_id)
+);
+CREATE TABLE plans (
+    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    title TEXT NOT NULL, markdown TEXT NOT NULL, status TEXT NOT NULL
+);
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(id),
+    title TEXT NOT NULL, markdown TEXT NOT NULL, status TEXT NOT NULL
+);
+CREATE TABLE worktrees (
+    id TEXT PRIMARY KEY, folder_id TEXT NOT NULL REFERENCES folders(id),
+    path TEXT NOT NULL UNIQUE, commit_hash TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE test_profiles (
+    id TEXT PRIMARY KEY, folder_id TEXT NOT NULL REFERENCES folders(id),
+    name TEXT NOT NULL, config TEXT NOT NULL, project TEXT NOT NULL, grep TEXT NOT NULL
+);
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, folder_id TEXT NOT NULL,
+    task_id TEXT REFERENCES tasks(id), worktree_id TEXT REFERENCES worktrees(id),
+    kind TEXT NOT NULL, provider TEXT NOT NULL, title TEXT NOT NULL, cwd TEXT NOT NULL,
+    status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, exit_code INTEGER, report TEXT,
+    FOREIGN KEY(folder_id, workspace_id) REFERENCES folders(id, workspace_id)
+);
+CREATE INDEX runs_workspace_time ON runs(workspace_id, started_at);
+CREATE TABLE run_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id),
+    stream TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX events_run_sequence ON run_events(run_id, sequence);
+CREATE TABLE releases (
+    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    name TEXT NOT NULL, created_at TEXT NOT NULL,
+    staging_approved_at TEXT, staging_evidence TEXT, production_approved_at TEXT,
+    UNIQUE(workspace_id, name), UNIQUE(id, workspace_id)
+);
+CREATE TABLE release_pins (
+    release_id TEXT NOT NULL, workspace_id TEXT NOT NULL, folder_id TEXT NOT NULL,
+    commit_hash TEXT NOT NULL, PRIMARY KEY(release_id, folder_id),
+    FOREIGN KEY(release_id, workspace_id) REFERENCES releases(id, workspace_id),
+    FOREIGN KEY(folder_id, workspace_id) REFERENCES folders(id, workspace_id)
+);
+PRAGMA user_version=1;
+";
+
+const HOOK_SCHEMA: &str = "
+CREATE TABLE hook_folders (
+    folder_id TEXT PRIMARY KEY REFERENCES folders(id)
+);
+CREATE TABLE hook_sessions (
+    folder_id TEXT NOT NULL REFERENCES folders(id), session TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(id), PRIMARY KEY(folder_id,session)
+);
+ALTER TABLE run_events ADD COLUMN source_id TEXT;
+CREATE UNIQUE INDEX events_hook_receipt ON run_events(run_id, source_id) WHERE source_id IS NOT NULL;
+PRAGMA user_version=2;
+";
+
+const CI_SCHEMA: &str = "
+CREATE TABLE ci_dispatches (
+    id TEXT PRIMARY KEY, release_id TEXT NOT NULL REFERENCES releases(id),
+    provider TEXT NOT NULL, target TEXT NOT NULL, workflow TEXT NOT NULL, workflow_ref TEXT NOT NULL,
+    status TEXT NOT NULL, created_at TEXT NOT NULL, detail TEXT
+);
+CREATE UNIQUE INDEX ci_dispatch_once ON ci_dispatches(release_id,provider,target,workflow,workflow_ref)
+WHERE status IN ('submitting','accepted','unknown');
+PRAGMA user_version=3;
+";
+
+const RELEASE_GATE_SCHEMA: &str = "
+ALTER TABLE releases ADD COLUMN require_tests INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version=4;
+";
+
+const CI_STATUS_SCHEMA: &str = "
+ALTER TABLE ci_dispatches ADD COLUMN remote_run_id INTEGER;
+ALTER TABLE ci_dispatches ADD COLUMN remote_status TEXT;
+ALTER TABLE ci_dispatches ADD COLUMN remote_conclusion TEXT;
+ALTER TABLE ci_dispatches ADD COLUMN remote_updated_at TEXT;
+UPDATE ci_dispatches SET remote_run_id=CAST(substr(detail,length('GitHub accepted the request. Workflow run ')+1) AS INTEGER)
+    WHERE status='accepted' AND detail GLOB 'GitHub accepted the request. Workflow run [0-9]*.';
+PRAGMA user_version=5;
+";
+
+const DISPATCH_FIELDS: &str = "ci_dispatches.id,provider,target,workflow,workflow_ref,
+    ci_dispatches.status,ci_dispatches.created_at,detail,remote_run_id,remote_status,remote_conclusion,remote_updated_at";
+
+fn dispatch(row: &Row<'_>) -> rusqlite::Result<Dispatch> {
+    let remote_run_id: Option<i64> = row.get(8)?;
+    let remote_status: Option<String> = row.get(9)?;
+    let remote_run = if let (Some(id), Some(status)) = (remote_run_id, remote_status) {
+        Some(WorkflowRun {
+            id,
+            status,
+            conclusion: row.get(10)?,
+            updated_at: row.get(11)?,
+        })
+    } else {
+        None
+    };
+    Ok(Dispatch {
+        id: row.get(0)?,
+        provider: row.get(1)?,
+        target: row.get(2)?,
+        workflow: row.get(3)?,
+        workflow_ref: row.get(4)?,
+        status: row.get(5)?,
+        created_at: row.get(6)?,
+        detail: row.get(7)?,
+        remote_run_id,
+        remote_run,
+    })
+}
+
+const RUN_FIELDS: &str = "id, workspace_id, folder_id, task_id, worktree_id,
+                         kind, provider, title, cwd, status, started_at, finished_at, exit_code, report";
+
+fn rows<T>(
+    db: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut statement = db.prepare(sql).map_err(error)?;
+    let records = statement.query_map(args, map).map_err(error)?;
+    records.collect::<rusqlite::Result<Vec<_>>>().map_err(error)
+}
+
+fn workspace(row: &Row<'_>) -> rusqlite::Result<Workspace> {
+    Ok(Workspace {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+    })
+}
+
+fn folder(row: &Row<'_>) -> rusqlite::Result<Folder> {
+    Ok(Folder {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        project_id: row.get(2)?,
+        name: row.get(3)?,
+        path: row.get(4)?,
+        is_git: row.get(5)?,
+    })
+}
+
+fn profile(row: &Row<'_>) -> rusqlite::Result<TestProfile> {
+    Ok(TestProfile {
+        id: row.get(0)?,
+        folder_id: row.get(1)?,
+        name: row.get(2)?,
+        config: row.get(3)?,
+        project: row.get(4)?,
+        grep: row.get(5)?,
+    })
+}
+
+fn run(row: &Row<'_>) -> rusqlite::Result<Run> {
+    let report: Option<String> = row.get(13)?;
+    Ok(Run {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        folder_id: row.get(2)?,
+        task_id: row.get(3)?,
+        worktree_id: row.get(4)?,
+        kind: row.get(5)?,
+        provider: row.get(6)?,
+        title: row.get(7)?,
+        cwd: row.get(8)?,
+        status: row.get(9)?,
+        started_at: row.get(10)?,
+        finished_at: row.get(11)?,
+        exit_code: row.get(12)?,
+        report: report
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|cause| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    13,
+                    rusqlite::types::Type::Text,
+                    Box::new(cause),
+                )
+            })?,
+    })
+}
+
+fn release(row: &Row<'_>) -> rusqlite::Result<Release> {
+    Ok(Release {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        name: row.get(2)?,
+        created_at: row.get(3)?,
+        staging_approved_at: row.get(4)?,
+        staging_evidence: row.get(5)?,
+        production_approved_at: row.get(6)?,
+        pins: Vec::new(),
+        require_tests: row.get(7)?,
+    })
+}
+
+fn pins(db: &Connection, release_id: &str) -> Result<Vec<Pin>> {
+    rows(
+        db,
+        "SELECT folder_id,commit_hash FROM release_pins WHERE release_id=? ORDER BY folder_id",
+        [release_id],
+        |row| {
+            Ok(Pin {
+                folder_id: row.get(0)?,
+                commit: row.get(1)?,
+            })
+        },
+    )
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut db = Connection::open(path).map_err(error)?;
+        db.busy_timeout(Duration::from_secs(5)).map_err(error)?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")
+            .map_err(error)?;
+        let version: u32 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(error)?;
+        let migrations = [
+            SCHEMA,
+            HOOK_SCHEMA,
+            CI_SCHEMA,
+            RELEASE_GATE_SCHEMA,
+            CI_STATUS_SCHEMA,
+        ];
+        if version as usize > migrations.len() {
+            return Err(format!("Unsupported VibeOps database version {version}."));
+        }
+        let pending = &migrations[version as usize..];
+        if !pending.is_empty() {
+            let tx = db.transaction().map_err(error)?;
+            for migration in pending {
+                tx.execute_batch(migration).map_err(error)?;
+            }
+            tx.commit().map_err(error)?;
+        }
+        db.execute(
+            "UPDATE runs SET status='interrupted', finished_at=? WHERE status='running' AND provider<>'cursor_ide'",
+            [now()],
+        )
+        .map_err(error)?;
+        db.execute("UPDATE ci_dispatches SET status='unknown', detail='VibeOps quit before confirming the remote result. Check GitHub Actions.' WHERE status='submitting'", []).map_err(error)?;
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+
+    fn with<T>(&self, action: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        action(&mut *self.0.lock().map_err(error)?)
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        self.with(|db| {
+            let mut releases = rows(db, "SELECT id,workspace_id,name,created_at,staging_approved_at,
+                staging_evidence,production_approved_at,require_tests FROM releases ORDER BY created_at DESC", [], release)?;
+            for item in &mut releases {
+                item.pins = pins(db, &item.id)?;
+            }
+            Ok(Snapshot {
+                workspaces: rows(db, "SELECT id,name,kind FROM workspaces ORDER BY lower(name),id", [], workspace)?,
+                projects: rows(db, "SELECT id,workspace_id,name FROM projects ORDER BY lower(name),id", [], |row| {
+                    Ok(Project { id: row.get(0)?, workspace_id: row.get(1)?, name: row.get(2)? })
+                })?,
+                folders: rows(db, "SELECT id,workspace_id,project_id,name,path,is_git FROM folders ORDER BY lower(name),id", [], folder)?,
+                plans: rows(db, "SELECT id,workspace_id,title,markdown,status FROM plans ORDER BY rowid DESC", [], |row| {
+                    Ok(Plan { id: row.get(0)?, workspace_id: row.get(1)?, title: row.get(2)?,
+                              markdown: row.get(3)?, status: row.get(4)? })
+                })?,
+                tasks: rows(db, "SELECT id,plan_id,title,markdown,status FROM tasks ORDER BY rowid", [], |row| {
+                    Ok(Task { id: row.get(0)?, plan_id: row.get(1)?, title: row.get(2)?,
+                              markdown: row.get(3)?, status: row.get(4)? })
+                })?,
+                worktrees: rows(db, "SELECT id,folder_id,path,commit_hash,created_at FROM worktrees ORDER BY created_at DESC", [], |row| {
+                    Ok(Worktree { id: row.get(0)?, folder_id: row.get(1)?, path: row.get(2)?,
+                                  commit: row.get(3)?, created_at: row.get(4)? })
+                })?,
+                profiles: rows(db, "SELECT id,folder_id,name,config,project,grep FROM test_profiles ORDER BY lower(name),id", [], profile)?,
+                runs: rows(db, &format!("SELECT {RUN_FIELDS} FROM (
+                    SELECT {RUN_FIELDS}, ROW_NUMBER() OVER (PARTITION BY workspace_id ORDER BY started_at DESC, id) AS position
+                    FROM runs) WHERE position <= 100 OR status='running' ORDER BY started_at DESC,id"), [], run)?,
+                releases,
+            })
+        })
+    }
+
+    pub fn workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        self.with(|db| {
+            db.query_row(
+                "SELECT id,name,kind FROM workspaces WHERE id=?",
+                [workspace_id],
+                workspace,
+            )
+            .optional()
+            .map_err(error)?
+            .ok_or_else(|| "Workspace no longer exists.".into())
+        })
+    }
+
+    pub fn create_workspace(&self, name: String, kind: String) -> Result<Workspace> {
+        let item = Workspace {
+            id: id(),
+            name: required(&name, "Workspace name", 100)?,
+            kind,
+        };
+        if !["Company", "Client", "Personal", "Open source", "Other"].contains(&item.kind.as_str())
+        {
+            return Err("Select a workspace type.".into());
+        }
+        self.with(|db| {
+            db.execute(
+                "INSERT INTO workspaces VALUES (?,?,?)",
+                params![item.id, item.name, item.kind],
+            )
+            .map_err(error)?;
+            Ok(item)
+        })
+    }
+
+    pub fn create_project(&self, workspace_id: String, name: String) -> Result<Project> {
+        self.workspace(&workspace_id)?;
+        let item = Project {
+            id: id(),
+            workspace_id,
+            name: required(&name, "Project name", 100)?,
+        };
+        self.with(|db| {
+            let changed = db
+                .execute(
+                    "INSERT INTO projects VALUES (?,?,?) ON CONFLICT(workspace_id,name) DO NOTHING",
+                    params![item.id, item.workspace_id, item.name],
+                )
+                .map_err(error)?;
+            if changed == 0 {
+                return Err("A project with that name already exists in this workspace.".into());
+            }
+            Ok(item)
+        })
+    }
+
+    pub fn add_folder(&self, item: Folder) -> Result<Folder> {
+        self.with(|db| {
+            let project_exists = db.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND workspace_id=?)",
+                params![item.project_id, item.workspace_id], |row| row.get::<_, bool>(0)).map_err(error)?;
+            if !project_exists { return Err("Project does not belong to this workspace.".into()); }
+            let changed = db.execute("INSERT INTO folders VALUES (?,?,?,?,?,?) ON CONFLICT(project_id,path) DO NOTHING",
+                params![item.id,item.workspace_id,item.project_id,item.name,item.path,item.is_git]).map_err(error)?;
+            if changed == 0 { return Err("This folder is already registered in the project.".into()); }
+            Ok(item)
+        })
+    }
+
+    pub fn folder(&self, workspace_id: &str, folder_id: &str) -> Result<Folder> {
+        self.with(|db| db.query_row("SELECT id,workspace_id,project_id,name,path,is_git FROM folders WHERE id=? AND workspace_id=?",
+            params![folder_id, workspace_id], folder).optional().map_err(error)?
+            .ok_or_else(|| "Folder does not belong to this workspace.".into()))
+    }
+
+    pub fn save_plan(
+        &self,
+        workspace_id: &str,
+        plan_id: Option<String>,
+        title: String,
+        markdown: String,
+        status: String,
+    ) -> Result<String> {
+        let title = required(&title, "Plan title", 150)?;
+        validate_entry(&markdown, &status)?;
+        self.workspace(workspace_id)?;
+        self.with(|db| {
+            if let Some(plan_id) = plan_id {
+                let changed = db.execute("UPDATE plans SET title=?,markdown=?,status=? WHERE id=? AND workspace_id=?",
+                    params![title,markdown,status,plan_id,workspace_id]).map_err(error)?;
+                if changed == 0 { return Err("Plan does not belong to this workspace.".into()); }
+                return Ok(plan_id);
+            }
+            let plan_id = id();
+            db.execute("INSERT INTO plans VALUES (?,?,?,?,?)",
+                params![plan_id,workspace_id,title,markdown,status]).map_err(error)?;
+            Ok(plan_id)
+        })
+    }
+
+    pub fn save_task(
+        &self,
+        workspace_id: &str,
+        plan_id: &str,
+        task_id: Option<String>,
+        title: String,
+        markdown: String,
+        status: String,
+    ) -> Result<String> {
+        let title = required(&title, "Task title", 150)?;
+        validate_entry(&markdown, &status)?;
+        self.with(|db| {
+            let belongs = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM plans WHERE id=? AND workspace_id=?)",
+                    params![plan_id, workspace_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(error)?;
+            if !belongs {
+                return Err("Plan does not belong to this workspace.".into());
+            }
+            if let Some(task_id) = task_id {
+                let changed = db
+                    .execute(
+                        "UPDATE tasks SET title=?,markdown=?,status=? WHERE id=? AND plan_id=?",
+                        params![title, markdown, status, task_id, plan_id],
+                    )
+                    .map_err(error)?;
+                if changed == 0 {
+                    return Err("Task does not belong to this plan.".into());
+                }
+                return Ok(task_id);
+            }
+            let task_id = id();
+            db.execute(
+                "INSERT INTO tasks VALUES (?,?,?,?,?)",
+                params![task_id, plan_id, title, markdown, status],
+            )
+            .map_err(error)?;
+            Ok(task_id)
+        })
+    }
+
+    pub fn task(&self, workspace_id: &str, task_id: &str) -> Result<Task> {
+        self.with(|db| {
+            db.query_row(
+                "SELECT tasks.id,plan_id,tasks.title,tasks.markdown,tasks.status FROM tasks
+             JOIN plans ON plans.id=tasks.plan_id WHERE tasks.id=? AND plans.workspace_id=?",
+                params![task_id, workspace_id],
+                |row| {
+                    Ok(Task {
+                        id: row.get(0)?,
+                        plan_id: row.get(1)?,
+                        title: row.get(2)?,
+                        markdown: row.get(3)?,
+                        status: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(error)?
+            .ok_or_else(|| "Task does not belong to this workspace.".into())
+        })
+    }
+
+    pub fn add_worktree(&self, item: &Worktree) -> Result<()> {
+        self.with(|db| {
+            db.execute(
+                "INSERT INTO worktrees VALUES (?,?,?,?,?)",
+                params![
+                    item.id,
+                    item.folder_id,
+                    item.path,
+                    item.commit,
+                    item.created_at
+                ],
+            )
+            .map(|_| ())
+            .map_err(error)
+        })
+    }
+
+    pub fn save_profile(
+        &self,
+        workspace_id: &str,
+        folder_id: &str,
+        profile_id: Option<String>,
+        fields: [String; 4],
+    ) -> Result<String> {
+        self.folder(workspace_id, folder_id)?;
+        let [name, config, project, grep] = fields;
+        let name = required(&name, "Profile name", 100)?;
+        if [&config, &project, &grep]
+            .iter()
+            .any(|value| value.len() > 1024 || value.contains('\0'))
+        {
+            return Err("Playwright configuration fields must be at most 1024 bytes.".into());
+        }
+        self.with(|db| {
+            if let Some(profile_id) = profile_id {
+                let changed = db.execute("UPDATE test_profiles SET name=?,config=?,project=?,grep=? WHERE id=? AND folder_id=?",
+                   params![name,config,project,grep,profile_id,folder_id]).map_err(error)?;
+                if changed == 0 { return Err("Test profile does not belong to this folder.".into()); }
+                return Ok(profile_id);
+            }
+            let profile_id = id();
+            db.execute("INSERT INTO test_profiles VALUES (?,?,?,?,?,?)",
+                params![profile_id,folder_id,name,config,project,grep]).map_err(error)?;
+            Ok(profile_id)
+        })
+    }
+
+    pub fn profile(&self, workspace_id: &str, profile_id: &str) -> Result<TestProfile> {
+        self.with(|db| db.query_row("SELECT test_profiles.id,folder_id,test_profiles.name,config,project,grep
+            FROM test_profiles JOIN folders ON folders.id=folder_id WHERE test_profiles.id=? AND workspace_id=?",
+            params![profile_id,workspace_id], profile).optional().map_err(error)?
+            .ok_or_else(|| "Test profile does not belong to this workspace.".into()))
+    }
+
+    pub fn worktree(&self, folder_id: &str, worktree_id: &str) -> Result<Worktree> {
+        self.with(|db| db.query_row("SELECT id,folder_id,path,commit_hash,created_at FROM worktrees WHERE id=? AND folder_id=?",
+            params![worktree_id,folder_id], |row| Ok(Worktree { id: row.get(0)?, folder_id: row.get(1)?,
+                path: row.get(2)?, commit: row.get(3)?, created_at: row.get(4)? }))
+            .optional().map_err(error)?.ok_or_else(|| "Worktree does not belong to this folder.".into()))
+    }
+
+    pub fn add_run(&self, item: &Run) -> Result<()> {
+        self.with(|db| {
+            db.execute(
+                "INSERT INTO runs (id,workspace_id,folder_id,task_id,worktree_id,kind,provider,
+            title,cwd,status,started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    item.id,
+                    item.workspace_id,
+                    item.folder_id,
+                    item.task_id,
+                    item.worktree_id,
+                    item.kind,
+                    item.provider,
+                    item.title,
+                    item.cwd,
+                    item.status,
+                    item.started_at
+                ],
+            )
+            .map(|_| ())
+            .map_err(error)
+        })
+    }
+
+    pub fn finish_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        code: Option<i32>,
+        report: Option<TestSummary>,
+    ) -> Result<()> {
+        let json = report
+            .map(|summary| serde_json::to_string(&summary))
+            .transpose()
+            .map_err(error)?;
+        self.with(|db| db.execute("UPDATE runs SET status=?,finished_at=?,exit_code=?,report=? WHERE id=? AND status='running'",
+            params![status,now(),code,json,run_id]).map(|_| ()).map_err(error))
+    }
+
+    pub fn run(&self, workspace_id: &str, run_id: &str) -> Result<Run> {
+        self.with(|db| {
+            db.query_row(
+                &format!("SELECT {RUN_FIELDS} FROM runs WHERE id=? AND workspace_id=?"),
+                params![run_id, workspace_id],
+                run,
+            )
+            .optional()
+            .map_err(error)?
+            .ok_or_else(|| "Run does not belong to this workspace.".into())
+        })
+    }
+
+    pub fn event(&self, run_id: &str, stream: &str, kind: &str, message: &str) -> Result<RunEvent> {
+        self.with(|db| {
+            let created_at = now();
+            let sequence = db.query_row("INSERT INTO run_events (run_id,stream,kind,message,created_at)
+                VALUES (?,?,?,?,?) RETURNING sequence", params![run_id,stream,kind,message,created_at],
+                |row| row.get::<_, i64>(0)).map_err(error)?;
+            db.execute("DELETE FROM run_events WHERE run_id=? AND sequence < (
+               SELECT sequence FROM run_events WHERE run_id=? ORDER BY sequence DESC LIMIT 1 OFFSET 499)",
+               params![run_id,run_id]).map_err(error)?;
+            Ok(RunEvent { sequence, run_id: run_id.into(), stream: stream.into(), kind: kind.into(),
+                message: message.into(), created_at })
+        })
+    }
+
+    pub fn events(&self, workspace_id: &str, run_id: &str) -> Result<Vec<RunEvent>> {
+        self.run(workspace_id, run_id)?;
+        self.with(|db| {
+            rows(
+                db,
+                "SELECT sequence,run_id,stream,kind,message,created_at FROM run_events
+            WHERE run_id=? ORDER BY sequence",
+                [run_id],
+                |row| {
+                    Ok(RunEvent {
+                        sequence: row.get(0)?,
+                        run_id: row.get(1)?,
+                        stream: row.get(2)?,
+                        kind: row.get(3)?,
+                        message: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
+                },
+            )
+        })
+    }
+
+    pub fn enable_hook(&self, folder_id: &str) -> Result<()> {
+        self.with(|db| {
+            db.execute(
+                "INSERT INTO hook_folders VALUES (?) ON CONFLICT DO NOTHING",
+                [folder_id],
+            )
+            .map(|_| ())
+            .map_err(error)
+        })
+    }
+
+    pub fn hook_folders(&self) -> Result<Vec<Folder>> {
+        self.with(|db| {
+            rows(
+                db,
+                "SELECT id,workspace_id,project_id,name,path,is_git
+            FROM folders JOIN hook_folders ON folder_id=id",
+                [],
+                folder,
+            )
+        })
+    }
+
+    pub fn ingest_hook(
+        &self,
+        folder: &Folder,
+        receipt: &str,
+        event: &HookEvent,
+    ) -> Result<Option<RunChange>> {
+        if event.session.is_empty() || event.session.len() > 640 || receipt.len() > 64 {
+            return Ok(None);
+        }
+        let (kind, message, finished) = match event.event.as_str() {
+            "sessionStart" => ("session", "Cursor IDE session started.", None),
+            "beforeSubmitPrompt" => ("session", "Cursor IDE started a turn.", None),
+            "postToolUse" => ("activity", "Cursor IDE completed a tool call.", None),
+            "stop" | "sessionEnd" => (
+                "status",
+                if event.event == "stop" {
+                    "Cursor IDE turn ended."
+                } else {
+                    "Cursor IDE session ended."
+                },
+                Some(match event.reason.as_str() {
+                    "completed" => "succeeded",
+                    "error" => "failed",
+                    "aborted" => "cancelled",
+                    _ => "interrupted",
+                }),
+            ),
+            _ => return Ok(None),
+        };
+        self.with(|db| {
+            let tx = db.transaction().map_err(error)?;
+            let created_at = now();
+            let existing: Option<String> = tx.query_row("SELECT run_id FROM hook_sessions WHERE folder_id=? AND session=?",
+                params![folder.id,event.session], |row| row.get(0)).optional().map_err(error)?;
+            let run_id = if let Some(run_id) = existing { run_id } else {
+                if event.event == "sessionEnd" { return Ok(None); }
+                let run_id = id();
+                tx.execute("INSERT INTO runs (id,workspace_id,folder_id,kind,provider,title,cwd,status,started_at)
+                    VALUES (?,?,?,'agent','cursor_ide','Cursor IDE session',?,'running',?)",
+                    params![run_id,folder.workspace_id,folder.id,folder.path,created_at]).map_err(error)?;
+                tx.execute("INSERT INTO hook_sessions VALUES (?,?,?)", params![folder.id,event.session,run_id]).map_err(error)?;
+                run_id
+            };
+            let sequence = tx.query_row("INSERT INTO run_events (run_id,stream,kind,message,created_at,source_id)
+                VALUES (?,'hook',?,?,?,?) ON CONFLICT DO NOTHING RETURNING sequence",
+                params![run_id,kind,message,created_at,receipt], |row| row.get::<_, i64>(0)).optional().map_err(error)?;
+            let Some(sequence) = sequence else { return Ok(None); };
+            if let Some(status) = finished {
+                tx.execute("UPDATE runs SET status=?, finished_at=? WHERE id=? AND status IN ('running','interrupted')",
+                    params![status,created_at,run_id]).map_err(error)?;
+            } else if event.event == "beforeSubmitPrompt" {
+                tx.execute("UPDATE runs SET status='running', finished_at=NULL WHERE id=?",
+                    [&run_id]).map_err(error)?;
+            }
+            tx.execute("DELETE FROM run_events WHERE run_id=? AND sequence < (
+               SELECT sequence FROM run_events WHERE run_id=? ORDER BY sequence DESC LIMIT 1 OFFSET 499)",
+               params![run_id,run_id]).map_err(error)?;
+            tx.commit().map_err(error)?;
+            Ok(Some(RunChange { workspace_id: folder.workspace_id.clone(), run_id: run_id.clone(),
+                event: Some(RunEvent { sequence, run_id, stream: "hook".into(), kind: kind.into(),
+                    message: message.into(), created_at }) }))
+        })
+    }
+
+    pub fn add_release(&self, item: &Release) -> Result<()> {
+        self.with(|db| {
+            let tx = db.transaction().map_err(error)?;
+            let changed = tx
+                .execute(
+                    "INSERT INTO releases (id,workspace_id,name,created_at,require_tests) VALUES (?,?,?,?,?)
+                ON CONFLICT(workspace_id,name) DO NOTHING",
+                    params![item.id, item.workspace_id, item.name, item.created_at, item.require_tests],
+                )
+                .map_err(error)?;
+            if changed == 0 {
+                return Err("A manifest with that name already exists in this workspace.".into());
+            }
+            for pin in &item.pins {
+                tx.execute(
+                    "INSERT INTO release_pins VALUES (?,?,?,?)",
+                    params![item.id, item.workspace_id, pin.folder_id, pin.commit],
+                )
+                .map_err(error)?;
+            }
+            tx.commit().map_err(error)
+        })
+    }
+
+    pub fn release(&self, workspace_id: &str, release_id: &str) -> Result<Release> {
+        self.with(|db| {
+            let mut item = db
+                .query_row(
+                    "SELECT id,workspace_id,name,created_at,staging_approved_at,staging_evidence,
+                production_approved_at,require_tests FROM releases WHERE id=? AND workspace_id=?",
+                    params![release_id, workspace_id],
+                    release,
+                )
+                .optional()
+                .map_err(error)?
+                .ok_or("Manifest does not belong to this workspace.")?;
+            item.pins = pins(db, release_id)?;
+            Ok(item)
+        })
+    }
+
+    pub fn unverified_pins(&self, release: &Release) -> Result<Vec<Pin>> {
+        if !release.require_tests {
+            return Ok(Vec::new());
+        }
+        self.with(|db| {
+            let mut query = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM runs WHERE workspace_id=? AND folder_id=?
+                AND kind='test' AND status='succeeded' AND json_extract(report,'$.verifiedCommit')=?)").map_err(error)?;
+            let mut missing = Vec::new();
+            for pin in &release.pins {
+                let verified = query.query_row(params![release.workspace_id,pin.folder_id,pin.commit],
+                    |row| row.get::<_, bool>(0)).map_err(error)?;
+                if !verified { missing.push(pin.clone()); }
+            }
+            Ok(missing)
+        })
+    }
+
+    pub fn dispatches(&self, workspace_id: &str, release_id: &str) -> Result<Vec<Dispatch>> {
+        self.release(workspace_id, release_id)?;
+        self.with(|db| {
+            rows(
+                db,
+                &format!(
+                    "SELECT {DISPATCH_FIELDS} FROM ci_dispatches WHERE release_id=?
+            ORDER BY created_at DESC,id"
+                ),
+                [release_id],
+                dispatch,
+            )
+        })
+    }
+
+    pub fn dispatch(
+        &self,
+        workspace_id: &str,
+        release_id: &str,
+        dispatch_id: &str,
+    ) -> Result<Dispatch> {
+        self.with(|db| {
+            db.query_row(
+                &format!(
+                    "SELECT {DISPATCH_FIELDS} FROM ci_dispatches
+            JOIN releases ON releases.id=ci_dispatches.release_id
+            WHERE ci_dispatches.id=? AND release_id=? AND workspace_id=?"
+                ),
+                params![dispatch_id, release_id, workspace_id],
+                dispatch,
+            )
+            .optional()
+            .map_err(error)?
+            .ok_or_else(|| "Dispatch does not belong to this workspace and manifest.".into())
+        })
+    }
+
+    pub fn save_workflow_run(&self, dispatch_id: &str, run: &WorkflowRun) -> Result<()> {
+        self.with(|db| db.execute("UPDATE ci_dispatches SET remote_status=?,remote_conclusion=?,remote_updated_at=?
+            WHERE id=? AND status='accepted' AND remote_run_id=? AND (remote_updated_at IS NULL OR remote_updated_at < ?)",
+            params![run.status,run.conclusion,run.updated_at,dispatch_id,run.id,run.updated_at]).map(|_| ()).map_err(error))
+    }
+
+    pub fn reserve_dispatch(&self, release_id: &str, item: &Dispatch) -> Result<()> {
+        self.with(|db| {
+            let inserted = db.execute("INSERT INTO ci_dispatches (id,release_id,provider,target,workflow,workflow_ref,status,created_at)
+                VALUES (?,?,?,?,?,?,'submitting',?) ON CONFLICT DO NOTHING",
+                params![item.id,release_id,item.provider,item.target,item.workflow,item.workflow_ref,item.created_at]).map_err(error)?;
+            if inserted == 0 { return Err("This staging request is already in progress, accepted, or awaiting confirmation. Check GitHub Actions.".into()); }
+            Ok(())
+        })
+    }
+
+    pub fn complete_dispatch(
+        &self,
+        dispatch_id: &str,
+        status: &str,
+        detail: &str,
+        remote_run_id: Option<i64>,
+    ) -> Result<()> {
+        self.with(|db| {
+            db.execute(
+                "UPDATE ci_dispatches SET status=?,detail=?,remote_run_id=? WHERE id=? AND status='submitting'",
+                params![status, detail, remote_run_id, dispatch_id],
+            )
+            .map(|_| ())
+            .map_err(error)
+        })
+    }
+
+    pub fn approve_release(
+        &self,
+        workspace_id: &str,
+        release_id: &str,
+        step: &str,
+        evidence: &str,
+    ) -> Result<()> {
+        let (sql, value) = match step {
+            "staging" => ("UPDATE releases SET staging_approved_at=? WHERE id=? AND workspace_id=? AND staging_approved_at IS NULL", now()),
+            "evidence" => ("UPDATE releases SET staging_evidence=? WHERE id=? AND workspace_id=?
+                AND staging_approved_at IS NOT NULL AND production_approved_at IS NULL", required(evidence, "Staging verification evidence", 2000)?),
+            "production" => ("UPDATE releases SET production_approved_at=? WHERE id=? AND workspace_id=?
+                AND staging_evidence IS NOT NULL AND production_approved_at IS NULL", now()),
+            _ => return Err("Unknown release approval step.".into()),
+        };
+        self.with(|db| {
+            if db
+                .execute(sql, params![value, release_id, workspace_id])
+                .map_err(error)?
+                == 0
+            {
+                return Err(
+                    "This release step is unavailable or has already been completed.".into(),
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
+fn validate_entry(markdown: &str, status: &str) -> Result<()> {
+    if !["todo", "in_progress", "done"].contains(&status) {
+        return Err("Select a valid status.".into());
+    }
+    if markdown.len() > 250_000 {
+        return Err("Markdown must be at most 250 KB.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_existing_dispatch_receipts_without_losing_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibeops.sqlite3");
+        let db = Connection::open(&db_path).unwrap();
+        for migration in [SCHEMA, HOOK_SCHEMA, CI_SCHEMA, RELEASE_GATE_SCHEMA] {
+            db.execute_batch(migration).unwrap();
+        }
+        db.execute_batch(
+            "
+            INSERT INTO workspaces VALUES ('workspace','Legacy workspace','Personal');
+            INSERT INTO releases VALUES ('release','workspace','Legacy release','2026-12-01',
+                '2026-12-01',NULL,NULL,0);
+            INSERT INTO ci_dispatches VALUES ('dispatch','release','vercel','staging-project',
+                'team/repo/staging.yml','main','accepted','2026-12-01',
+                'GitHub accepted the request. Workflow run 2048.');
+            INSERT INTO ci_dispatches VALUES ('unknown','release','vercel','other-project',
+                'team/repo/staging.yml','main','accepted','2026-12-01',
+                'GitHub accepted the request. Check GitHub Actions for the run result.');
+        ",
+        )
+        .unwrap();
+        drop(db);
+        let store = Store::open(&db_path).unwrap();
+        let release = store.release("workspace", "release").unwrap();
+        assert_eq!(release.staging_approved_at.as_deref(), Some("2026-12-01"));
+        assert_eq!(
+            store
+                .dispatch("workspace", "release", "dispatch")
+                .unwrap()
+                .remote_run_id,
+            Some(2048)
+        );
+        assert_eq!(
+            store
+                .dispatch("workspace", "release", "unknown")
+                .unwrap()
+                .remote_run_id,
+            None
+        );
+    }
+}

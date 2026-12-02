@@ -1,0 +1,37 @@
+{
+  "name": "vibeops",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "build": "tsc -b && vite build",
+    "check": "tsc -b",
+    "tauri": "tauri",
+    "test:ui": "playwright test",
+    "lint": "biome lint --error-on-warnings src tests vite.config.ts playwright.config.ts",
+    "knip": "knip"
+  },
+  "dependencies": {
+    "@fontsource/outfit": "5.3.0",
+    "@tauri-apps/api": "2.12.5",
+    "@tauri-apps/plugin-dialog": "2.8.4",
+    "dompurify": "3.4.14",
+    "lucide-react": "1.85.0",
+    "micromark": "4.0.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@playwright/test": "1.63.0",
+    "@tauri-apps/cli": "2.12.6",
+    "@types/node": "24.13.3",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "knip": "6.50.0",
+    "typescript": "6.0.3",
+    "vite": "8.4.0"
+  }
+}
