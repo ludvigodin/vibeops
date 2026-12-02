@@ -1,7 +1,7 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { ArrowDownToLine, ArrowLeft, ChevronRight, FileDiff, FolderGit2, FolderOpen, GitBranch, GitMerge, Plus, RefreshCw, Terminal } from 'lucide-react';
 import { useEffect, useId, useState } from 'react';
-import { api, type Folder, type GitStatus, type GitText, type MergePreview, type Project, type Worktree } from '../api';
+import { api, type DiffMode, type Folder, type GitStatus, type GitText, type MergePreview, type Project, type Worktree } from '../api';
 import { Badge, Empty, ErrorBox, Field, Header, Modal, short, useAction } from '../ui';
 
 export function Projects({ workspaceId, projects, folders, worktrees, checkout, refresh }: {
@@ -103,7 +103,7 @@ function Checkout({ folder, worktreeId, worktrees, inspect, refresh }: {
   const [status, setStatus] = useState<GitStatus>();
   const [loadError, setLoadError] = useState('');
   const [remote, setRemote] = useState('');
-  const [mode, setMode] = useState('working');
+  const [mode, setMode] = useState<DiffMode>('working');
   const [base, setBase] = useState('HEAD');
   const [incoming, setIncoming] = useState('');
   const [reference, setRef] = useState('HEAD');
@@ -173,7 +173,7 @@ function Checkout({ folder, worktreeId, worktrees, inspect, refresh }: {
               <Field label="Incoming revision"><input disabled={action.busy} value={incoming} list={branchList} placeholder="branch or commit" onChange={event => { setIncoming(event.target.value); setPreview(undefined); setDiff(undefined); }} /></Field>
             </div>
             <div className="inline-form">
-              <Field label="Diff source"><select disabled={action.busy} value={mode} onChange={event => { setMode(event.target.value); setDiff(undefined); }}>
+              <Field label="Diff source"><select disabled={action.busy} value={mode} onChange={event => { setMode(event.target.value as DiffMode); setDiff(undefined); }}>
                 <option value="working">Working changes</option><option value="staged">Staged changes</option><option value="compare">Compare revisions</option>
               </select></Field>
               <button type="button" className="button secondary" disabled={action.busy || (mode === 'compare' && (!base || !incoming))}

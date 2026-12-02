@@ -52,6 +52,13 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!data || !workspaceId) return;
+    if (data.workspaces.some(item => item.id === workspaceId)) return;
+    setWorkspaceId('');
+    localStorage.setItem('vibeops.workspace', '');
+  }, [data, workspaceId]);
+
+  useEffect(() => {
     if (!desktop) return;
     let active = true;
     let unlisten: (() => void) | undefined;
@@ -128,7 +135,11 @@ function App() {
           <span className="workspace-avatar" aria-hidden="true">{workspace ? workspace.name.slice(0, 1).toUpperCase() : <Layers3 size={15} />}</span>
           <span className="selector-value" aria-hidden="true">{workspace?.name ?? 'All workspaces'}</span>
           <select id="workspace" value={currentId} disabled={!data} onChange={event => {
-            if (event.target.value === '__new__') { newWorkspace(); return; }
+            if (event.target.value === '__new__') {
+              event.target.value = currentId;
+              newWorkspace();
+              return;
+            }
             selectWorkspace(event.target.value);
           }}>
             <option value="">All workspaces</option>

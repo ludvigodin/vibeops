@@ -45,6 +45,7 @@ pub fn configure(store: &Store, data: &Path, workspace_id: &str, folder_id: &str
     Ok(json!({
         "version": 1,
         "hooks": {
+            "sessionStart": [{"command": format!("{command} sessionStart")}],
             "sessionEnd": [{"command": format!("{command} sessionEnd")}],
             "beforeSubmitPrompt": [{"command": format!("{command} beforeSubmitPrompt")}],
             "postToolUse": [{"command": format!("{command} postToolUse")}],
@@ -58,6 +59,27 @@ fn shell_arg(path: &Path) -> Result<String> {
         .to_str()
         .ok_or("Hook configuration requires UTF-8 paths.")?;
     Ok(format!("'{}'", text.replace('\'', "'\"'\"'")))
+}
+
+fn quarantine_hook(path: &Path, reason: &str) {
+    eprintln!("Cursor hook rejected {}: {reason}", path.display());
+    let Some(parent) = path.parent() else {
+        let _ = fs::remove_file(path);
+        return;
+    };
+    let quarantine = parent.join(".rejected");
+    if fs::create_dir_all(&quarantine).is_err() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_owned())
+        .unwrap_or_else(|| std::ffi::OsString::from("hook.json"));
+    let destination = quarantine.join(name);
+    if fs::rename(path, &destination).is_err() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 pub fn watch(
@@ -88,14 +110,15 @@ pub fn watch(
                         for path in paths.into_iter().take(250) {
                             let Some(receipt) = path.file_stem().and_then(|part| part.to_str())
                             else {
+                                quarantine_hook(&path, "invalid receipt name");
                                 continue;
                             };
                             let Ok(file) = fs::File::open(&path) else {
                                 continue;
                             };
                             let parsed = serde_json::from_reader::<_, HookEvent>(file.take(4096));
-                            if let Ok(event) = parsed {
-                                match store.ingest_hook(&folder, receipt, &event) {
+                            match parsed {
+                                Ok(event) => match store.ingest_hook(&folder, receipt, &event) {
                                     Ok(Some(change)) => {
                                         publish(RunChange {
                                             event: None,
@@ -103,15 +126,19 @@ pub fn watch(
                                             run_id: change.run_id.clone(),
                                         });
                                         publish(change);
+                                        let _ = fs::remove_file(&path);
                                     }
-                                    Ok(None) => {}
+                                    Ok(None) => {
+                                        let _ = fs::remove_file(&path);
+                                    }
                                     Err(cause) => {
-                                        eprintln!("Cursor hook import failed: {cause}");
-                                        continue;
+                                        quarantine_hook(&path, &format!("ingest failed: {cause}"));
                                     }
+                                },
+                                Err(cause) => {
+                                    quarantine_hook(&path, &format!("invalid JSON: {cause}"));
                                 }
                             }
-                            let _ = fs::remove_file(path);
                         }
                     }
                 }

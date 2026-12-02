@@ -47,6 +47,24 @@ export type GitStatus = {
 export type GitText = { text: string; truncated: boolean };
 export type MergePreview = { base: string; incoming: string; clean: boolean; text: string };
 export type Capability = { id: string; name: string; executable: string | null; ready: boolean; acpAvailable: boolean; detail: string; transport: string };
+export type ApprovalStep = 'staging' | 'evidence' | 'production';
+export type DiffMode = 'working' | 'staged' | 'compare';
+export type CursorHookConfig = {
+  version: number;
+  hooks: Record<string, { command: string }[]>;
+};
+export type WorkflowRequest = {
+  endpoint: string;
+  body: {
+    ref: string;
+    inputs: {
+      vibeops_manifest: string;
+      vibeops_provider: string;
+      vibeops_target: string;
+      vibeops_environment: string;
+    };
+  };
+};
 
 export const api = {
   snapshot: () => invoke<Snapshot>('snapshot'),
@@ -56,7 +74,7 @@ export const api = {
     invoke<Folder>('register_folder', { workspaceId, projectId, path, name }),
   gitStatus: (workspaceId: string, folderId: string, worktreeId: string | null = null) =>
     invoke<GitStatus>('git_status', { workspaceId, folderId, worktreeId }),
-  gitDiff: (workspaceId: string, folderId: string, input: { mode: string; base: string; incoming: string; worktreeId: string | null }) =>
+  gitDiff: (workspaceId: string, folderId: string, input: { mode: DiffMode; base: string; incoming: string; worktreeId: string | null }) =>
     invoke<GitText>('git_diff', { workspaceId, folderId, ...input }),
   fetch: (workspaceId: string, folderId: string, remote: string) => invoke<void>('git_fetch', { workspaceId, folderId, remote }),
   merge: (workspaceId: string, folderId: string, base: string, incoming: string, worktreeId: string | null) =>
@@ -68,7 +86,7 @@ export const api = {
   task: (workspaceId: string, planId: string, entry: Omit<Entry, 'id'> & { id: string | null }) =>
     invoke<string>('save_task', { workspaceId, planId, entry }),
   capabilities: () => invoke<Capability[]>('agent_capabilities'),
-  cursorHook: (workspaceId: string, folderId: string) => invoke<unknown>('cursor_hook_setup', { workspaceId, folderId }),
+  cursorHook: (workspaceId: string, folderId: string) => invoke<CursorHookConfig>('cursor_hook_setup', { workspaceId, folderId }),
   agent: (workspaceId: string, input: { folderId: string; provider: string; transport: string; title: string; prompt: string; reference: string; taskId: string | null }) =>
     invoke<Run>('start_agent', { workspaceId, input }),
   profile: (workspaceId: string, input: Omit<Profile, 'id'> & { id: string | null }) =>
@@ -80,12 +98,12 @@ export const api = {
   release: (workspaceId: string, name: string, pins: Pin[], requireTests: boolean) =>
     invoke<Release>('create_release', { workspaceId, name, pins, requireTests }),
   readiness: (workspaceId: string, releaseId: string) => invoke<Pin[]>('release_readiness', { workspaceId, releaseId }),
-  approve: (workspaceId: string, releaseId: string, step: string, evidence = '') =>
+  approve: (workspaceId: string, releaseId: string, step: ApprovalStep, evidence = '') =>
     invoke<void>('approve_release', { workspaceId, releaseId, step, evidence, confirmed: true }),
   preview: (workspaceId: string, releaseId: string, provider: Provider, environment: Environment, target: string) =>
     invoke<CiPreview>('ci_preview', { workspaceId, releaseId, provider, environment, target }),
   workflowPreview: (workspaceId: string, releaseId: string, input: StagingInput) =>
-    invoke<unknown>('ci_workflow_preview', { workspaceId, releaseId, input }),
+    invoke<WorkflowRequest>('ci_workflow_preview', { workspaceId, releaseId, input }),
   dispatches: (workspaceId: string, releaseId: string) => invoke<Dispatch[]>('ci_dispatches', { workspaceId, releaseId }),
   refreshStaging: (workspaceId: string, releaseId: string, dispatchId: string) =>
     invoke<Dispatch>('refresh_staging_run', { workspaceId, releaseId, dispatchId }),

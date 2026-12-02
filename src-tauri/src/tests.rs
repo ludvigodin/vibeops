@@ -233,6 +233,27 @@ fn git_status_fetch_and_conflict_preview_preserve_the_original_checkout() {
         git::status(&repo).unwrap().changes.len(),
         overview.changes.len()
     );
+
+    let feature_tree = git::make_worktree(&store, &data, &folder, "feature").unwrap();
+    assert_ne!(feature_tree.id, worktree.id);
+    assert_eq!(
+        git::make_worktree(&store, &data, &folder, "feature")
+            .unwrap()
+            .id,
+        feature_tree.id
+    );
+    assert_eq!(
+        store.worktrees_for_commit(&folder.id, &feature).unwrap().len(),
+        1
+    );
+    let main_tree = git::make_worktree(&store, &data, &folder, &main).unwrap();
+    assert_ne!(main_tree.id, feature_tree.id);
+    assert_eq!(
+        git::make_worktree(&store, &data, &folder, &main)
+            .unwrap()
+            .id,
+        main_tree.id
+    );
 }
 
 #[test]

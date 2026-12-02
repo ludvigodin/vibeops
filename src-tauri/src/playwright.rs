@@ -34,10 +34,12 @@ pub fn prepare(data: &Path, cwd: &Path, profile: &TestProfile) -> Result<Launch>
         command.arg("--config").arg(file);
     }
     if !profile.project.trim().is_empty() {
-        command.arg(format!("--project={}", profile.project.trim()));
+        let project = playwright_flag(profile.project.trim(), "Playwright project")?;
+        command.arg(format!("--project={project}"));
     }
     if !profile.grep.trim().is_empty() {
-        command.arg(format!("--grep={}", profile.grep.trim()));
+        let grep = playwright_flag(profile.grep.trim(), "Playwright title filter")?;
+        command.arg(format!("--grep={grep}"));
     }
     Ok(Launch {
         command,
@@ -52,4 +54,11 @@ fn installed_cli(cwd: &Path) -> Result<PathBuf> {
     ["node_modules/@playwright/test/cli.js", "node_modules/playwright/cli.js"]
         .into_iter().map(|path| cwd.join(path)).find(|path| path.is_file())
         .ok_or_else(|| "Playwright is missing from this run folder. Install the project's local dependencies first.".into())
+}
+
+fn playwright_flag<'a>(value: &'a str, label: &str) -> Result<&'a str> {
+    if value.starts_with('-') || value.contains('\0') {
+        return Err(format!("{label} cannot start with '-' or contain a null byte."));
+    }
+    Ok(value)
 }

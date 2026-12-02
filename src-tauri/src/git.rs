@@ -524,6 +524,10 @@ pub fn make_worktree(
 ) -> Result<Worktree> {
     let path = repo_path(folder)?;
     let commit = resolve(&path, reference)?;
+    if let Some(existing) = reusable_worktree(store, data, folder, &commit)? {
+        return Ok(existing);
+    }
+    prune_unused_worktrees(store, data, folder, &commit)?;
     let worktree_id = id();
     let workspace_path = data.join("worktrees").join(&folder.workspace_id);
     fs::create_dir_all(&workspace_path).map_err(error)?;
@@ -551,11 +555,68 @@ pub fn make_worktree(
         GIT_OUTPUT_LIMIT,
         Duration::from_secs(120),
     )?)?;
-    store.add_worktree(&item).map_err(|cause| {
-        format!(
+    if let Err(cause) = store.add_worktree(&item) {
+        remove_worktree_disk(&path, &item.path);
+        return Err(format!(
             "Worktree created at {} but its registration failed: {cause}",
             item.path
-        )
-    })?;
+        ));
+    }
     Ok(item)
+}
+
+fn reusable_worktree(
+    store: &Store,
+    data: &Path,
+    folder: &Folder,
+    commit: &str,
+) -> Result<Option<Worktree>> {
+    for item in store.worktrees_for_commit(&folder.id, commit)? {
+        match checkout_path(data, folder, &item) {
+            Ok(checkout) if status(&checkout)?.changes.is_empty() => return Ok(Some(item)),
+            Ok(_) => {}
+            Err(_) if !store.worktree_in_use(&item.id)? => {
+                remove_worktree_disk(&repo_path(folder)?, &item.path);
+                let _ = store.delete_worktree(&item.id);
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+fn prune_unused_worktrees(
+    store: &Store,
+    data: &Path,
+    folder: &Folder,
+    commit: &str,
+) -> Result<()> {
+    let repo = repo_path(folder)?;
+    for item in store.worktrees_for_commit(&folder.id, commit)? {
+        if store.worktree_in_use(&item.id)? {
+            continue;
+        }
+        match checkout_path(data, folder, &item) {
+            Ok(checkout) if !status(&checkout)?.changes.is_empty() => continue,
+            Ok(_) | Err(_) => {
+                remove_worktree_disk(&repo, &item.path);
+                let _ = store.delete_worktree(&item.id);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_worktree_disk(repo: &Path, worktree_path: &str) {
+    let _ = git_with_timeout(
+        repo,
+        &["worktree", "remove", "--force", "--", worktree_path],
+        GIT_OUTPUT_LIMIT,
+        Duration::from_secs(60),
+    );
+    let path = Path::new(worktree_path);
+    if path.exists() {
+        let _ = fs::remove_dir_all(path);
+    }
+    let _ = git(repo, &["worktree", "prune"], GIT_OUTPUT_LIMIT);
 }

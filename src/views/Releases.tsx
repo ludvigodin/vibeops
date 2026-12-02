@@ -1,6 +1,6 @@
 import { ArrowLeft, ChevronRight, ClipboardCheck, Cloud, KeyRound, Plus, Rocket } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api, type Dispatch, type Environment, type StagingInput, type Folder, type Pin, type Provider, type Release, type Run } from '../api';
+import { api, type CiPreview, type Dispatch, type Environment, type StagingInput, type Folder, type Pin, type Provider, type Release, type Run, type WorkflowRequest } from '../api';
 import { Badge, Empty, ErrorBox, Field, Header, Modal, date, useAction } from '../ui';
 
 const providers: [Provider, string][] = [['github_actions', 'GitHub Actions'], ['vercel', 'Vercel'], ['supabase', 'Supabase']];
@@ -67,20 +67,27 @@ function ReleaseDetail({ release, repositories, tests, back, refresh }: {
   const [step, setStep] = useState<'staging' | 'evidence' | 'production'>();
   const [evidence, setEvidence] = useState('');
   const action = useAction();
-  const [readiness, setReadiness] = useState<{ verification: string; missing: Pin[] }>();
+  const [readiness, setReadiness] = useState<{ fingerprint: string; missing: Pin[] }>();
   const [readinessError, setReadinessError] = useState('');
-  const verification = tests.map(test => test.report?.verifiedCommit ?? '').filter(Boolean).join(':');
+  const fingerprint = [
+    release.id,
+    release.requireTests ? '1' : '0',
+    ...tests
+      .filter(test => test.report?.verifiedCommit)
+      .map(test => `${test.id}:${test.report?.verifiedCommit}`)
+      .sort(),
+  ].join('|');
   const { workspaceId, id, requireTests } = release;
   useEffect(() => {
     if (!requireTests) return;
     let active = true;
     api.readiness(workspaceId, id).then(
-      result => { if (active) { setReadiness({ verification, missing: result }); setReadinessError(''); } },
+      result => { if (active) { setReadiness({ fingerprint, missing: result }); setReadinessError(''); } },
       error => { if (active) setReadinessError(String(error)); },
     );
     return () => { active = false; };
-  }, [workspaceId, id, requireTests, verification]);
-  const missing = readiness?.verification === verification ? readiness.missing : undefined;
+  }, [workspaceId, id, requireTests, fingerprint]);
+  const missing = readiness?.fingerprint === fingerprint ? readiness.missing : undefined;
   const ready = !requireTests || missing?.length === 0;
   return <>
     <button type="button" className="text-button back" onClick={back}><ArrowLeft size={16} />Releases</button>
@@ -142,7 +149,7 @@ function Preview({ release }: { release: Release }) {
   const [target, setTarget] = useState('');
   const [workflow, setWorkflow] = useState('');
   const [workflowRef, setWorkflowRef] = useState('main');
-  const [preview, setPreview] = useState<unknown>();
+  const [preview, setPreview] = useState<WorkflowRequest | CiPreview>();
   const [reviewed, setReviewed] = useState<StagingInput>();
   const [confirming, setConfirming] = useState(false);
   const [dispatches, setDispatches] = useState<Dispatch[]>([]);

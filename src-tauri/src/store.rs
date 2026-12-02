@@ -506,6 +506,53 @@ impl Store {
         })
     }
 
+    pub fn worktrees_for_commit(&self, folder_id: &str, commit: &str) -> Result<Vec<Worktree>> {
+        self.with(|db| {
+            rows(
+                db,
+                "SELECT id,folder_id,path,commit_hash,created_at FROM worktrees
+                WHERE folder_id=? AND commit_hash=? ORDER BY created_at DESC",
+                params![folder_id, commit],
+                |row| {
+                    Ok(Worktree {
+                        id: row.get(0)?,
+                        folder_id: row.get(1)?,
+                        path: row.get(2)?,
+                        commit: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )
+        })
+    }
+
+    pub fn worktree_in_use(&self, worktree_id: &str) -> Result<bool> {
+        self.with(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE worktree_id=?)",
+                [worktree_id],
+                |row| row.get(0),
+            )
+            .map_err(error)
+        })
+    }
+
+    pub fn delete_worktree(&self, worktree_id: &str) -> Result<()> {
+        self.with(|db| {
+            let changed = db
+                .execute(
+                    "DELETE FROM worktrees WHERE id=? AND NOT EXISTS (
+                        SELECT 1 FROM runs WHERE worktree_id=worktrees.id)",
+                    [worktree_id],
+                )
+                .map_err(error)?;
+            if changed == 0 {
+                return Err("Worktree is still referenced by a run.".into());
+            }
+            Ok(())
+        })
+    }
+
     pub fn save_profile(
         &self,
         workspace_id: &str,
@@ -521,6 +568,9 @@ impl Store {
             .any(|value| value.len() > 1024 || value.contains('\0'))
         {
             return Err("Playwright configuration fields must be at most 1024 bytes.".into());
+        }
+        if project.trim().starts_with('-') || grep.trim().starts_with('-') {
+            return Err("Playwright project and title filter cannot start with '-'.".into());
         }
         self.with(|db| {
             if let Some(profile_id) = profile_id {

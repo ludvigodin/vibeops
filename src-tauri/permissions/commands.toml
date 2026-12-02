@@ -1,0 +1,167 @@
+[[permission]]
+identifier = "allow-snapshot"
+description = "Read the local workspace snapshot."
+commands.allow = ["snapshot"]
+
+[[permission]]
+identifier = "allow-create-workspace"
+description = "Create a workspace."
+commands.allow = ["create_workspace"]
+
+[[permission]]
+identifier = "allow-create-project"
+description = "Create a project inside a workspace."
+commands.allow = ["create_project"]
+
+[[permission]]
+identifier = "allow-register-folder"
+description = "Register a local folder or Git repository."
+commands.allow = ["register_folder"]
+
+[[permission]]
+identifier = "allow-git-status"
+description = "Inspect Git status for a registered repository or worktree."
+commands.allow = ["git_status"]
+
+[[permission]]
+identifier = "allow-git-diff"
+description = "Read Git diffs for a registered repository or worktree."
+commands.allow = ["git_diff"]
+
+[[permission]]
+identifier = "allow-git-fetch"
+description = "Fetch remote-tracking branches for a registered repository."
+commands.allow = ["git_fetch"]
+
+[[permission]]
+identifier = "allow-git-merge-preview"
+description = "Preview a Git merge without changing the working tree."
+commands.allow = ["git_merge_preview"]
+
+[[permission]]
+identifier = "allow-create-worktree"
+description = "Create a managed detached Git worktree."
+commands.allow = ["create_worktree"]
+
+[[permission]]
+identifier = "allow-save-plan"
+description = "Create or update a plan."
+commands.allow = ["save_plan"]
+
+[[permission]]
+identifier = "allow-save-task"
+description = "Create or update a plan task."
+commands.allow = ["save_task"]
+
+[[permission]]
+identifier = "allow-agent-capabilities"
+description = "Probe local agent CLI and ACP availability."
+commands.allow = ["agent_capabilities"]
+
+[[permission]]
+identifier = "allow-cursor-hook-setup"
+description = "Generate Cursor IDE hook configuration for a folder."
+commands.allow = ["cursor_hook_setup"]
+
+[[permission]]
+identifier = "allow-start-agent"
+description = "Start a local agent CLI or ACP session."
+commands.allow = ["start_agent"]
+
+[[permission]]
+identifier = "allow-save-profile"
+description = "Create or update a Playwright test profile."
+commands.allow = ["save_profile"]
+
+[[permission]]
+identifier = "allow-start-test"
+description = "Start a local Playwright test run."
+commands.allow = ["start_test"]
+
+[[permission]]
+identifier = "allow-run-events"
+description = "Read buffered events for a run."
+commands.allow = ["run_events"]
+
+[[permission]]
+identifier = "allow-cancel-run"
+description = "Cancel a VibeOps-managed process."
+commands.allow = ["cancel_run"]
+
+[[permission]]
+identifier = "allow-create-release"
+description = "Create a release manifest with pinned commits."
+commands.allow = ["create_release"]
+
+[[permission]]
+identifier = "allow-approve-release"
+description = "Record local release approvals and staging evidence."
+commands.allow = ["approve_release"]
+
+[[permission]]
+identifier = "allow-release-readiness"
+description = "Check Playwright evidence for a release gate."
+commands.allow = ["release_readiness"]
+
+[[permission]]
+identifier = "allow-ci-preview"
+description = "Preview a remote CI request without dispatching."
+commands.allow = ["ci_preview"]
+
+[[permission]]
+identifier = "allow-ci-workflow-preview"
+description = "Preview a GitHub Actions staging workflow request."
+commands.allow = ["ci_workflow_preview"]
+
+[[permission]]
+identifier = "allow-ci-dispatches"
+description = "List staging dispatch history for a release."
+commands.allow = ["ci_dispatches"]
+
+[[permission]]
+identifier = "allow-refresh-staging-run"
+description = "Refresh a GitHub Actions workflow run status."
+commands.allow = ["refresh_staging_run"]
+
+[[permission]]
+identifier = "allow-dispatch-staging"
+description = "Dispatch a staging GitHub Actions workflow."
+commands.allow = ["dispatch_staging"]
+
+[[permission]]
+identifier = "allow-update-secret"
+description = "Save or remove a workspace CI credential in the Keychain."
+commands.allow = ["update_secret"]
+
+[[set]]
+identifier = "default"
+description = "All VibeOps local IPC commands for the main window."
+permissions = [
+  "allow-snapshot",
+  "allow-create-workspace",
+  "allow-create-project",
+  "allow-register-folder",
+  "allow-git-status",
+  "allow-git-diff",
+  "allow-git-fetch",
+  "allow-git-merge-preview",
+  "allow-create-worktree",
+  "allow-save-plan",
+  "allow-save-task",
+  "allow-agent-capabilities",
+  "allow-cursor-hook-setup",
+  "allow-start-agent",
+  "allow-save-profile",
+  "allow-start-test",
+  "allow-run-events",
+  "allow-cancel-run",
+  "allow-create-release",
+  "allow-approve-release",
+  "allow-release-readiness",
+  "allow-ci-preview",
+  "allow-ci-workflow-preview",
+  "allow-ci-dispatches",
+  "allow-refresh-staging-run",
+  "allow-dispatch-staging",
+  "allow-update-secret"
+]

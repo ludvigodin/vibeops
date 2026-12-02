@@ -19,23 +19,23 @@ pub struct StagingInput {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRequest {
-    endpoint: String,
-    body: DispatchBody,
+    pub endpoint: String,
+    pub body: DispatchBody,
 }
 
 #[derive(Serialize)]
-struct DispatchBody {
+pub struct DispatchBody {
     #[serde(rename = "ref")]
-    workflow_ref: String,
-    inputs: Inputs,
+    pub workflow_ref: String,
+    pub inputs: Inputs,
 }
 
 #[derive(Serialize)]
-struct Inputs {
-    vibeops_manifest: String,
-    vibeops_provider: String,
-    vibeops_target: String,
-    vibeops_environment: &'static str,
+pub struct Inputs {
+    pub vibeops_manifest: String,
+    pub vibeops_provider: String,
+    pub vibeops_target: String,
+    pub vibeops_environment: &'static str,
 }
 
 pub fn prepare(
