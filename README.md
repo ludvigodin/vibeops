@@ -4,6 +4,42 @@
 
 A local-first macOS desktop command center for development across independent companies, clients, and personal projects. VibeOps uses Tauri v2, Rust, React, TypeScript, SQLite, and Git.
 
+## Architecture
+
+React talks to a Rust backend over Tauri IPC. Domain state lives in SQLite. Secrets stay in macOS Keychain. Git, agent CLIs, Playwright, and GitHub Actions run as local processes under your OS identity.
+
+```mermaid
+flowchart LR
+  UI[React UI] -->|invoke / events| Core[Tauri Rust core]
+  Core --> DB[(SQLite)]
+  Core --> Keychain[macOS Keychain]
+  Core --> FS[App Support worktrees<br/>hooks inbox / reports]
+  Core --> Git[Git]
+  Core --> Agents[Cursor / Codex / Claude<br/>CLI or ACP]
+  Core --> Tests[Playwright]
+  Core --> GH[GitHub Actions API]
+```
+
+Workspaces group projects and folders on disk. Plans, runs, and releases hang off that same scope.
+
+```mermaid
+erDiagram
+  Workspace ||--o{ Project : contains
+  Project ||--o{ Folder : registers
+  Folder ||--o{ Worktree : manages
+  Folder ||--o{ TestProfile : configures
+  Workspace ||--o{ Plan : owns
+  Plan ||--o{ Task : contains
+  Workspace ||--o{ Run : records
+  Folder ||--o{ Run : targets
+  Task ||--o| Run : may_launch
+  Worktree ||--o| Run : may_host
+  Workspace ||--o{ Release : owns
+  Release ||--o{ Pin : pins
+  Folder ||--o{ Pin : referenced
+  Release ||--o{ Dispatch : staging_ci
+```
+
 ## Run locally
 
 Install Xcode or its Command Line Tools, Git 2.38 or newer for merge previews, Node.js 24 LTS, and Rust stable. The locked toolchain was tested with Rust 1.100 and Apple Git 2.50.
@@ -32,7 +68,7 @@ The app bundle is written under `src-tauri/target/release/bundle/macos/`. Signin
 | Module | Local workflow |
 | --- | --- |
 | Projects | Create projects within multiple workspaces and register existing Git repositories or ordinary folders. |
-| Git | Inspect branches, upstream position, changed files, staged and working diffs, and differences between revisions. Explicitly fetch into the selected remote’s tracking namespace. Simulate a merge and create detached checkouts with their own status and diff views. |
+| Git | Inspect status, history, and diffs. Fetch remotes, switch or create branches on a clean checkout, fast-forward pull, and push after an explicit review confirmation. Simulate a merge and create or remove managed worktrees. |
 | Plans | Write and preview Markdown plans and tasks, update their status, and attach tasks to agent launches. |
 | Agents | Probe Cursor, Codex, and Claude Code capabilities. Launch read-only CLI or supported ACP sessions, watch activity and logs, and stop VibeOps-managed processes. Observe Cursor IDE sessions using opt-in hooks. |
 | Testing | Configure a local Playwright profile with a config file, project, and title filter. Run it in the source folder or a managed worktree. Review duration, test outcomes, exit status, and logs. |
@@ -40,11 +76,59 @@ The app bundle is written under `src-tauri/target/release/bundle/macos/`. Signin
 | Remote CI | Preview requests for GitHub Actions, Vercel, or Supabase. Explicitly send staging workflow dispatches via GitHub Actions and refresh the workflow result when GitHub returns a run ID. Production is preview and approval only. |
 | Integrations | Save or remove a workspace-, provider-, and environment-scoped credential in macOS Keychain. |
 
+### Agent launch
+
+Repository sessions get a detached checkout at the selected revision. Plain-folder sessions use the registered path. Provider transports stay read-only.
+
+```mermaid
+sequenceDiagram
+  participant UI as React UI
+  participant Core as start_agent
+  participant Git as git
+  participant Prov as providers / ACP
+  participant PM as ProcessManager
+  participant DB as SQLite
+
+  UI->>Core: folder, provider, transport, prompt, revision, task?
+  alt git folder
+    Core->>Git: create managed worktree
+    Git-->>Core: App Support checkout
+  else plain folder
+    Core->>Core: use registered path
+  end
+  alt CLI
+    Core->>Prov: Cursor Ask / Codex read-only / Claude Read+Glob+Grep
+  else ACP
+    Core->>Prov: negotiate Ask mode and deny FS/terminal/perms
+  end
+  Core->>PM: spawn scrubbed environment
+  PM->>DB: run + streamed events
+  PM-->>UI: run-change
+```
+
+### Release to staging CI
+
+Local evidence and staging approval come first. Dispatch always goes through GitHub Actions `workflow_dispatch`, including Vercel and Supabase targets.
+
+```mermaid
+flowchart TD
+  Create[Create release pins] --> Gate{Require tests?}
+  Gate -->|yes| Evidence[Qualifying Playwright runs<br/>at exact commits]
+  Gate -->|no| Staging
+  Evidence --> Staging[Approve staging]
+  Staging --> Preview[Preview workflow and inputs]
+  Preview --> Confirm[Confirm workflow, ref, and target]
+  Confirm --> Dispatch[Dispatch staging via GitHub Actions]
+  Dispatch --> Keychain[Read GitHub Actions staging token]
+  Dispatch --> Refresh[Refresh run status when an ID returns]
+  Refresh --> Manual[Verify in GitHub before production]
+```
+
 ### Git and process boundaries
 
-Merging, pushing, resetting, deleting branches, and removing worktrees are manual Git operations. Git merge previews compare two resolved commit IDs and may write temporary tree objects to Git’s local object database. Your branch, index, and checked-out files stay in place. Fetch uses configured Git authentication and atomically updates remote-tracking branches. Merge previews and manifests require reachable local commits.
+Merging commits, resetting, and deleting branches stay outside VibeOps. Merge previews compare two resolved commit IDs and may write temporary tree objects to Git’s local object database. Your branch, index, and checked-out files stay in place. Fetch updates remote-tracking branches with configured Git authentication. Branch switch and fast-forward pull require a clean checkout. Push requires a reviewed destination and commit plus an explicit confirmation. Merge previews and manifests require reachable local commits.
 
-Agent launches from repositories use a distinct detached checkout at the selected revision. They start with committed content, so they omit dirty changes and untracked files from the original checkout. Plain-folder sessions use the registered directory. To remove an unused checkout, review it first and use `git worktree remove /path/to/checkout` without `--force`. Linked worktrees share objects and repo configuration. Inspect a managed checkout from **Projects** or follow **Inspect worktree** in a run.
+Agent launches from repositories use a distinct detached checkout at the selected revision. They start with committed content, so they omit dirty changes and untracked files from the original checkout. Plain-folder sessions use the registered directory. Remove an unused checkout from **Projects** after review. Linked worktrees share objects and repo configuration. Inspect a managed checkout from **Projects** or follow **Inspect worktree** in a run.
 
 Provider read-only modes and a restricted environment are used for agent sessions. Workspace isolation is logical. Locally installed providers, Git-configured tools, and Playwright projects run with your OS identity and may read local files or use their own authenticated configuration. Register trusted repositories and dependencies. Keep production credentials and private data outside agent-accessible folders and provider configuration. VibeOps Keychain credentials are never added to agent or Playwright environments. Agent messages and process output are stored locally, with the most recent 500 events per run displayed. Treat the database as sensitive project data.
 
@@ -57,6 +141,16 @@ Install and sign in to your provider in its own CLI, then select **Agents → Sc
 - **Claude Code** uses print mode with the read-only Read, Glob, and Grep tools. MCP tools are disabled.
 - **ACP** is available for Cursor when its CLI exposes `acp`, or for locally installed `codex-acp` and `claude-agent-acp` executables. VibeOps negotiates ACP v1, requires an Ask/read-only mode, and denies client filesystem, terminal, and permission requests before sending a prompt. Select the CLI transport if a provider cannot negotiate a supported mode.
 - **Cursor IDE hooks** are available under **Agents → Cursor IDE hooks**. Add the generated entries to the selected folder’s `.cursor/hooks.json`. Replace earlier VibeOps entries and keep any unrelated hooks. The forwarding script requires Python 3 and reports local turn starts, completion, and tool-call activity without recording prompts or tool arguments. Cursor IDE sessions remain controlled in Cursor.
+
+```mermaid
+flowchart LR
+  CursorIDE[Cursor IDE] --> HooksJSON[.cursor/hooks.json]
+  HooksJSON --> Script[cursor-hook.py]
+  Script --> Inbox[App Support/cursor-hooks]
+  Inbox --> Watcher[hooks watcher]
+  Watcher --> DB[(runs / run_events)]
+  Watcher --> UI[run-change]
+```
 
 [Cursor CLI](https://cursor.com/docs/cli/overview) · [Cursor hooks](https://cursor.com/docs/hooks) · [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) · [ACP v1](https://agentclientprotocol.com/protocol/v1/initialization)
 
