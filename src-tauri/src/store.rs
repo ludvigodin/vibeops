@@ -418,18 +418,39 @@ impl Store {
         let item = Workspace {
             id: id(),
             name: required(&name, "Workspace name", 100)?,
-            kind,
+            kind: workspace_kind(&kind)?,
         };
-        if !["Company", "Client", "Personal", "Open source", "Other"].contains(&item.kind.as_str())
-        {
-            return Err("Select a workspace type.".into());
-        }
         self.with(|db| {
             db.execute(
                 "INSERT INTO workspaces VALUES (?,?,?)",
                 params![item.id, item.name, item.kind],
             )
             .map_err(error)?;
+            Ok(item)
+        })
+    }
+
+    pub fn rename_workspace(
+        &self,
+        workspace_id: String,
+        name: String,
+        kind: String,
+    ) -> Result<Workspace> {
+        let item = Workspace {
+            id: workspace_id,
+            name: required(&name, "Workspace name", 100)?,
+            kind: workspace_kind(&kind)?,
+        };
+        self.with(|db| {
+            let changed = db
+                .execute(
+                    "UPDATE workspaces SET name=?,kind=? WHERE id=?",
+                    params![item.name, item.kind, item.id],
+                )
+                .map_err(error)?;
+            if changed == 0 {
+                return Err("Workspace no longer exists.".into());
+            }
             Ok(item)
         })
     }
@@ -450,6 +471,42 @@ impl Store {
                 .map_err(error)?;
             if changed == 0 {
                 return Err("A project with that name already exists in this workspace.".into());
+            }
+            Ok(item)
+        })
+    }
+
+    pub fn rename_project(
+        &self,
+        workspace_id: String,
+        project_id: String,
+        name: String,
+    ) -> Result<Project> {
+        self.workspace(&workspace_id)?;
+        let item = Project {
+            id: project_id,
+            workspace_id,
+            name: required(&name, "Project name", 100)?,
+        };
+        self.with(|db| {
+            let conflict = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE workspace_id=? AND name=? AND id!=?)",
+                    params![item.workspace_id, item.name, item.id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(error)?;
+            if conflict {
+                return Err("A project with that name already exists in this workspace.".into());
+            }
+            let changed = db
+                .execute(
+                    "UPDATE projects SET name=? WHERE id=? AND workspace_id=?",
+                    params![item.name, item.id, item.workspace_id],
+                )
+                .map_err(error)?;
+            if changed == 0 {
+                return Err("Project does not belong to this workspace.".into());
             }
             Ok(item)
         })
@@ -1065,6 +1122,13 @@ fn release_event(db: &Connection, release_id: &str, kind: &str, detail: &str) ->
     Ok(())
 }
 
+fn workspace_kind(kind: &str) -> Result<String> {
+    if !["Company", "Client", "Personal", "Open source", "Other"].contains(&kind) {
+        return Err("Select a workspace type.".into());
+    }
+    Ok(kind.to_owned())
+}
+
 fn validate_entry(markdown: &str, status: &str) -> Result<()> {
     if !["todo", "in_progress", "done"].contains(&status) {
         return Err("Select a valid status.".into());
@@ -1078,6 +1142,40 @@ fn validate_entry(markdown: &str, status: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renames_workspaces_and_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.sqlite3")).unwrap();
+        let workspace = store
+            .create_workspace("Studio North".into(), "Company".into())
+            .unwrap();
+        let project = store
+            .create_project(workspace.id.clone(), "Platform".into())
+            .unwrap();
+        let renamed = store
+            .rename_workspace(workspace.id.clone(), "Studio South".into(), "Client".into())
+            .unwrap();
+        assert_eq!(renamed.name, "Studio South");
+        assert_eq!(renamed.kind, "Client");
+        assert_eq!(store.workspace(&workspace.id).unwrap().name, "Studio South");
+        let sibling = store
+            .create_project(workspace.id.clone(), "Mobile".into())
+            .unwrap();
+        let project = store
+            .rename_project(workspace.id.clone(), project.id.clone(), "Core".into())
+            .unwrap();
+        assert_eq!(project.name, "Core");
+        assert!(store
+            .rename_project(workspace.id.clone(), sibling.id.clone(), "Core".into())
+            .is_err());
+        assert!(store
+            .rename_project("missing".into(), project.id.clone(), "Elsewhere".into())
+            .is_err());
+        assert!(store
+            .rename_workspace("missing".into(), "Gone".into(), "Personal".into())
+            .is_err());
+    }
 
     #[test]
     fn migrates_existing_dispatch_receipts_without_losing_approvals() {

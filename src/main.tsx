@@ -3,7 +3,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
-import { Activity, Bot, ChevronRight, ChevronsUpDown, FlaskConical, FolderOpen, Layers3, LayoutDashboard, ListTodo, Plug2, Plus, Rocket } from 'lucide-react';
+import { Activity, Bot, ChevronRight, ChevronsUpDown, FlaskConical, FolderOpen, Layers3, LayoutDashboard, ListTodo, Pencil, Plug2, Plus, Rocket } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource/outfit/latin-500.css';
@@ -71,7 +71,7 @@ function App() {
   const [activeRun, setActiveRun] = useState<Run>();
   const [linkedTask, setLinkedTask] = useState<Task>();
   const [checkout, setCheckout] = useState<{ folderId: string; worktreeId: string }>();
-  const [makingWorkspace, setMakingWorkspace] = useState(false);
+  const [workspaceDialog, setWorkspaceDialog] = useState<'new' | Workspace>();
   const [error, setError] = useState('');
   const [eventError, setEventError] = useState('');
   const sequence = useRef(0);
@@ -122,7 +122,8 @@ function App() {
     navigate(run.kind === 'agent' ? 'agents' : 'tests'); setActiveRun(run);
   }
 
-  const newWorkspace = () => setMakingWorkspace(true);
+  const newWorkspace = () => setWorkspaceDialog('new');
+  const renameWorkspace = () => { if (workspace) setWorkspaceDialog(workspace); };
   const scoped = <T extends { workspaceId: string }>(items: T[]) => items.filter(item => item.workspaceId === currentId);
 
   let content: ReactNode;
@@ -134,7 +135,8 @@ function App() {
     content = <section className="panel"><Empty icon={Activity} title={error ? 'Workspace data unavailable' : 'Opening VibeOps…'}
       action={error && <button type="button" className="button secondary" onClick={() => void refresh().catch(() => undefined)}>Retry</button>} /></section>;
   } else if (page === 'overview') {
-    content = <Dashboard data={data} workspace={workspace} openWorkspace={selectWorkspace} navigate={navigate} newWorkspace={newWorkspace} openRun={openRun} />;
+    content = <Dashboard data={data} workspace={workspace} openWorkspace={selectWorkspace} navigate={navigate}
+      newWorkspace={newWorkspace} renameWorkspace={renameWorkspace} openRun={openRun} />;
   } else if (!workspace && page === 'agents') {
     content = <GlobalAgents workspaces={data.workspaces} runs={data.runs} openRun={openRun} />;
   } else if (!workspace) {
@@ -216,9 +218,14 @@ function App() {
         <div className="topbar-inner">
           <div className="breadcrumbs"><Layers3 size={16} /> <span>{workspace?.name ?? 'All workspaces'}</span>
             <ChevronRight size={14} /> <strong>{pages.find(item => item.id === page)?.name}</strong></div>
-          {data && workspace && <button type="button" className="button secondary small-button topbar-action" onClick={newWorkspace}>
-            <Plus size={15} />New workspace
-          </button>}
+          {data && workspace && <div className="actions topbar-action">
+            <button type="button" className="button secondary small-button" onClick={renameWorkspace}>
+              <Pencil size={15} />Rename workspace
+            </button>
+            <button type="button" className="button secondary small-button" onClick={newWorkspace}>
+              <Plus size={15} />New workspace
+            </button>
+          </div>}
         </div>
       </div>
       <main className="main-scroll" ref={main}>
@@ -228,17 +235,25 @@ function App() {
         </div>
       </main>
     </div>
-    {makingWorkspace && <WorkspaceForm close={() => setMakingWorkspace(false)}
-      save={async item => { await refresh(); selectWorkspace(item.id); setMakingWorkspace(false); }} />}
+    {workspaceDialog && <WorkspaceForm key={workspaceDialog === 'new' ? 'new' : workspaceDialog.id}
+      workspace={workspaceDialog === 'new' ? undefined : workspaceDialog}
+      close={() => setWorkspaceDialog(undefined)}
+      save={async item => { await refresh(); selectWorkspace(item.id); setWorkspaceDialog(undefined); }} />}
   </div>;
 }
 
-function WorkspaceForm({ close, save }: { close: () => void; save: (item: Workspace) => Promise<void> }) {
-  const [name, setName] = useState('');
-  const [kind, setKind] = useState('Personal');
+function WorkspaceForm({ workspace, close, save }: {
+  workspace?: Workspace; close: () => void; save: (item: Workspace) => Promise<void>;
+}) {
+  const [name, setName] = useState(workspace?.name ?? '');
+  const [kind, setKind] = useState(workspace?.kind ?? 'Personal');
   const action = useAction();
-  return <Modal title="New workspace" submit="Create workspace" onClose={close} busy={action.busy} error={action.error}
-    onSubmit={() => void action.run(async () => save(await api.workspace(name, kind)))}>
+  const editing = !!workspace;
+  return <Modal title={editing ? 'Rename workspace' : 'New workspace'} submit={editing ? 'Save changes' : 'Create workspace'}
+    onClose={close} busy={action.busy} error={action.error}
+    onSubmit={() => void action.run(async () => save(editing
+      ? await api.renameWorkspace(workspace.id, name, kind)
+      : await api.workspace(name, kind)))}>
     <Field label="Workspace name"><input required maxLength={100} value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Studio North" /></Field>
     <Field label="Workspace type"><select value={kind} onChange={event => setKind(event.target.value)}>
       {['Personal', 'Company', 'Client', 'Open source', 'Other'].map(option => <option key={option}>{option}</option>)}

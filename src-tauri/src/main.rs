@@ -39,7 +39,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::snapshot,
             commands::create_workspace,
+            commands::rename_workspace,
             commands::create_project,
+            commands::rename_project,
             commands::register_folder,
             commands::git_status,
             commands::git_diff,

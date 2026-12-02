@@ -1,5 +1,5 @@
 import { open } from '@tauri-apps/plugin-dialog';
-import { ArrowDownToLine, ArrowLeft, ChevronRight, FileDiff, FolderGit2, FolderOpen, GitBranch, GitMerge, Plus, RefreshCw, Terminal } from 'lucide-react';
+import { ArrowDownToLine, ArrowLeft, ChevronRight, FileDiff, FolderGit2, FolderOpen, GitBranch, GitMerge, Pencil, Plus, RefreshCw, Terminal } from 'lucide-react';
 import { useEffect, useId, useState } from 'react';
 import { api, type DiffMode, type Folder, type GitStatus, type GitText, type MergePreview, type Project, type PushReview, type Worktree } from '../api';
 import { Badge, Empty, ErrorBox, Field, Header, Modal, short, useAction } from '../ui';
@@ -8,7 +8,7 @@ export function Projects({ workspaceId, projects, folders, worktrees, checkout, 
   workspaceId: string; projects: Project[]; folders: Folder[]; worktrees: Worktree[];
   checkout?: { folderId: string; worktreeId: string }; refresh: () => Promise<void>;
 }) {
-  const [dialog, setDialog] = useState<'project' | Project>();
+  const [dialog, setDialog] = useState<'project' | { kind: 'folder' | 'rename'; project: Project }>();
   const [mergeCenter, setMergeCenter] = useState(false);
   const [selected, setSelected] = useState(() => folders.find(folder => folder.id === checkout?.folderId));
   if (selected) return <Repository key={selected.id} folder={selected}
@@ -27,7 +27,14 @@ export function Projects({ workspaceId, projects, folders, worktrees, checkout, 
         const entries = folders.filter(folder => folder.projectId === project.id);
         return <section className="panel" key={project.id}>
           <div className="panel-heading"><h2><FolderOpen size={18} />{project.name}</h2>
-            <button type="button" className="button secondary small-button" onClick={() => setDialog(project)}><Plus size={16} />Add folder</button>
+            <div className="actions">
+              <button type="button" className="button secondary small-button" onClick={() => setDialog({ kind: 'rename', project })}>
+                <Pencil size={15} />Rename project
+              </button>
+              <button type="button" className="button secondary small-button" onClick={() => setDialog({ kind: 'folder', project })}>
+                <Plus size={16} />Add folder
+              </button>
+            </div>
           </div>
           {!entries.length ? <p className="row-note">No folders registered.</p> : entries.map(folder => {
             const contents = <><span className={`tile small ${folder.isGit ? 'violet' : 'blue'}`}>{folder.isGit ? <FolderGit2 size={17} /> : <FolderOpen size={17} />}</span>
@@ -40,8 +47,11 @@ export function Projects({ workspaceId, projects, folders, worktrees, checkout, 
         </section>;
       })}</div>}
     {dialog === 'project' && <ProjectForm workspaceId={workspaceId} close={() => setDialog(undefined)}
-      saved={async project => { await refresh(); setDialog(project); }} />}
-    {dialog && dialog !== 'project' && <FolderForm project={dialog} close={() => setDialog(undefined)}
+      saved={async project => { await refresh(); setDialog({ kind: 'folder', project }); }} />}
+    {dialog && dialog !== 'project' && dialog.kind === 'rename' && <ProjectForm
+      key={dialog.project.id} workspaceId={workspaceId} project={dialog.project} close={() => setDialog(undefined)}
+      saved={async () => { await refresh(); setDialog(undefined); }} />}
+    {dialog && dialog !== 'project' && dialog.kind === 'folder' && <FolderForm project={dialog.project} close={() => setDialog(undefined)}
       saved={async () => { await refresh(); setDialog(undefined); }} />}
   </>;
 }
@@ -94,11 +104,17 @@ function MergeCenter({ workspaceId, folders, back }: { workspaceId: string; fold
   </>;
 }
 
-function ProjectForm({ workspaceId, close, saved }: { workspaceId: string; close: () => void; saved: (project: Project) => Promise<void> }) {
-  const [name, setName] = useState('');
+function ProjectForm({ workspaceId, project, close, saved }: {
+  workspaceId: string; project?: Project; close: () => void; saved: (project: Project) => Promise<void>;
+}) {
+  const [name, setName] = useState(project?.name ?? '');
   const action = useAction();
-  return <Modal title="New project" submit="Create project" onClose={close} busy={action.busy} error={action.error}
-    onSubmit={() => void action.run(async () => saved(await api.project(workspaceId, name)))}>
+  const editing = !!project;
+  return <Modal title={editing ? 'Rename project' : 'New project'} submit={editing ? 'Save changes' : 'Create project'}
+    onClose={close} busy={action.busy} error={action.error}
+    onSubmit={() => void action.run(async () => saved(editing
+      ? await api.renameProject(workspaceId, project.id, name)
+      : await api.project(workspaceId, name)))}>
     <Field label="Project name"><input required value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Customer portal" maxLength={100} /></Field>
   </Modal>;
 }

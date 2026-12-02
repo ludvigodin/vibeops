@@ -38,6 +38,20 @@ async function installBridge(page: Page) {
               data.projects.push(project);
               return project;
             }
+            case 'rename_workspace': {
+              const workspace = data.workspaces.find(item => item.id === args.workspaceId) as { id: string; name: string; kind: string } | undefined;
+              if (!workspace) throw new Error('Workspace no longer exists.');
+              workspace.name = String(args.name);
+              workspace.kind = String(args.kind);
+              return structuredClone(workspace);
+            }
+            case 'rename_project': {
+              const project = data.projects.find(item => item.id === args.projectId && item.workspaceId === args.workspaceId) as
+                { id: string; name: string; workspaceId: string } | undefined;
+              if (!project) throw new Error('Project does not belong to this workspace.');
+              project.name = String(args.name);
+              return structuredClone(project);
+            }
             case 'register_folder': {
               const path = String(args.path);
               const isGit = path === '/tmp/portal' || path.includes('portal') || path.includes('repo');
@@ -178,16 +192,29 @@ test('workspace, project, checkout, and plan flows call the desktop bridge', asy
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Operations overview' })).toBeVisible();
   await createWorkspace(page, 'Studio North');
+  await page.getByRole('main').getByRole('button', { name: 'Rename workspace' }).click();
+  let dialog = page.getByRole('dialog');
+  await expect(dialog).toHaveAccessibleName('Rename workspace');
+  await dialog.getByLabel('Workspace name').fill('Studio South');
+  await dialog.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByRole('heading', { name: 'Studio South' })).toBeVisible();
 
   await page.getByRole('button', { name: 'Open projects' }).click();
   await page.getByRole('button', { name: 'New project' }).click();
-  let dialog = page.getByRole('dialog');
+  dialog = page.getByRole('dialog');
   await dialog.getByLabel('Project name').fill('Customer portal');
   await dialog.getByRole('button', { name: 'Create project' }).click();
   await expect(dialog).toHaveAccessibleName('Add folder to Customer portal');
   await dialog.getByLabel('Folder path').fill('/tmp/notes');
   await dialog.getByRole('button', { name: 'Register folder' }).click();
   await expect(page.getByText('/tmp/notes')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Rename project' }).click();
+  dialog = page.getByRole('dialog');
+  await expect(dialog).toHaveAccessibleName('Rename project');
+  await dialog.getByLabel('Project name').fill('Portal');
+  await dialog.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByRole('heading', { name: 'Portal' })).toBeVisible();
 
   await page.getByRole('button', { name: 'Add folder', exact: true }).click();
   dialog = page.getByRole('dialog');
@@ -223,7 +250,7 @@ test('workspace, project, checkout, and plan flows call the desktop bridge', asy
   await expect(page.getByText('No plans yet')).toBeVisible();
   await page.getByLabel('Workspace', { exact: true }).selectOption({ label: 'All workspaces' });
   await expect(page.getByRole('heading', { name: 'Operations overview' })).toBeVisible();
-  await expect(page.getByRole('button', { name: /Studio North/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Studio South/ })).toBeVisible();
   expect(pageErrors).toEqual([]);
 });
 

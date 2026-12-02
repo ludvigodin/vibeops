@@ -48,12 +48,32 @@ pub fn create_workspace(state: State<AppState>, name: String, kind: String) -> R
 }
 
 #[tauri::command]
+pub fn rename_workspace(
+    state: State<AppState>,
+    workspace_id: String,
+    name: String,
+    kind: String,
+) -> Result<Workspace> {
+    state.store.rename_workspace(workspace_id, name, kind)
+}
+
+#[tauri::command]
 pub fn create_project(
     state: State<AppState>,
     workspace_id: String,
     name: String,
 ) -> Result<Project> {
     state.store.create_project(workspace_id, name)
+}
+
+#[tauri::command]
+pub fn rename_project(
+    state: State<AppState>,
+    workspace_id: String,
+    project_id: String,
+    name: String,
+) -> Result<Project> {
+    state.store.rename_project(workspace_id, project_id, name)
 }
 
 #[tauri::command]

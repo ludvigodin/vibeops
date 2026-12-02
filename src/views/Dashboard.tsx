@@ -1,15 +1,15 @@
 import {
   Activity, ArrowRight, Bot, ChevronRight, CircleCheck, FlaskConical, FolderGit2, FolderOpen, Layers3,
-  ListTodo, Plus, Rocket, Workflow,
+  ListTodo, Pencil, Plus, Rocket, Workflow,
 } from 'lucide-react';
 import type { Run, Snapshot, Workspace } from '../api';
 import { ArrowLink, Badge, Empty, Header, date } from '../ui';
 
 export type Page = 'overview' | 'projects' | 'plans' | 'agents' | 'tests' | 'releases' | 'integrations';
 
-export function Dashboard({ data, workspace, openWorkspace, navigate, newWorkspace, openRun }: {
+export function Dashboard({ data, workspace, openWorkspace, navigate, newWorkspace, renameWorkspace, openRun }: {
   data: Snapshot; workspace: Workspace | undefined; openWorkspace: (id: string) => void;
-  navigate: (page: Page) => void; newWorkspace: () => void; openRun: (run: Run) => void;
+  navigate: (page: Page) => void; newWorkspace: () => void; renameWorkspace: () => void; openRun: (run: Run) => void;
 }) {
   const scope = <T extends { workspaceId: string }>(items: T[]) => workspace ? items.filter(item => item.workspaceId === workspace.id) : items;
   const projects = scope(data.projects);
@@ -50,9 +50,12 @@ export function Dashboard({ data, workspace, openWorkspace, navigate, newWorkspa
   return <>
     <Header title={workspace ? workspace.name : 'Operations overview'}
       description={workspace ? 'Projects, agent sessions, and release activity for this workspace.' : 'Track repositories, plans, and agent activity across every workspace.'}
-      actions={<button type="button" className="button primary" onClick={workspace ? () => navigate('projects') : newWorkspace}>
-        {workspace ? <FolderOpen size={16} /> : <Plus size={18} />}{workspace ? 'Open projects' : 'New workspace'}
-      </button>} />
+      actions={<>
+        {workspace && <button type="button" className="button secondary" onClick={renameWorkspace}><Pencil size={15} />Rename workspace</button>}
+        <button type="button" className="button primary" onClick={workspace ? () => navigate('projects') : newWorkspace}>
+          {workspace ? <FolderOpen size={16} /> : <Plus size={18} />}{workspace ? 'Open projects' : 'New workspace'}
+        </button>
+      </>} />
     <section className="metrics" aria-label="Workspace metrics">
       {metrics.map(({ label, value, icon: Icon, color }) => <section className="metric panel" key={label}>
         <div className="metric-value"><span>{label}</span><strong>{value}</strong></div>
