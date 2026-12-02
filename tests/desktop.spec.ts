@@ -33,11 +33,6 @@ async function installBridge(page: Page) {
               data.workspaces.push(workspace);
               return workspace;
             }
-            case 'create_project': {
-              const project = { id: data.projects.length ? `project-${data.projects.length + 1}` : 'project', name: args.name, workspaceId: args.workspaceId };
-              data.projects.push(project);
-              return project;
-            }
             case 'rename_workspace': {
               const workspace = data.workspaces.find(item => item.id === args.workspaceId) as { id: string; name: string; kind: string } | undefined;
               if (!workspace) throw new Error('Workspace no longer exists.');
@@ -52,16 +47,29 @@ async function installBridge(page: Page) {
               project.name = String(args.name);
               return structuredClone(project);
             }
-            case 'register_folder': {
+            case 'open_folder': {
               const path = String(args.path);
               const isGit = path === '/tmp/portal' || path.includes('portal') || path.includes('repo');
+              const name = path.split('/').filter(Boolean).at(-1) || (isGit ? 'portal' : 'notes');
+              const project = {
+                id: data.projects.length ? `project-${data.projects.length + 1}` : 'project',
+                name, workspaceId: args.workspaceId,
+              };
+              data.projects.push(project);
               const folder = {
                 id: path === '/tmp/portal' ? 'repo' : path === '/tmp/notes' ? 'notes' : isGit ? `repo-${data.folders.length + 1}` : `notes-${data.folders.length + 1}`,
-                name: args.name || (isGit ? 'portal' : 'notes'),
-                workspaceId: args.workspaceId, projectId: args.projectId, path, isGit,
+                name, workspaceId: args.workspaceId, projectId: project.id, path, isGit,
               };
               data.folders.push(folder);
               return folder;
+            }
+            case 'rescan_folders': {
+              for (const folder of data.folders) {
+                if (folder.workspaceId !== args.workspaceId) continue;
+                const path = String(folder.path);
+                folder.isGit = path === '/tmp/portal' || path.includes('portal') || path.includes('repo') || path === '/tmp/notes-git';
+              }
+              return structuredClone(data.folders.filter(item => item.workspaceId === args.workspaceId));
             }
             case 'git_status': {
               if (!String(args.folderId).startsWith('repo') && args.folderId !== 'repo') {
@@ -200,13 +208,11 @@ test('workspace, project, checkout, and plan flows call the desktop bridge', asy
   await expect(page.getByRole('heading', { name: 'Studio South' })).toBeVisible();
 
   await page.getByRole('button', { name: 'Open projects' }).click();
-  await page.getByRole('button', { name: 'New project' }).click();
+  await page.getByRole('button', { name: 'Add folder' }).click();
   dialog = page.getByRole('dialog');
-  await dialog.getByLabel('Project name').fill('Customer portal');
-  await dialog.getByRole('button', { name: 'Create project' }).click();
-  await expect(dialog).toHaveAccessibleName('Add folder to Customer portal');
+  await expect(dialog).toHaveAccessibleName('Add folder');
   await dialog.getByLabel('Folder path').fill('/tmp/notes');
-  await dialog.getByRole('button', { name: 'Register folder' }).click();
+  await dialog.getByRole('button', { name: 'Open folder' }).click();
   await expect(page.getByText('/tmp/notes')).toBeVisible();
 
   await page.getByRole('button', { name: 'Rename project' }).click();
@@ -214,12 +220,12 @@ test('workspace, project, checkout, and plan flows call the desktop bridge', asy
   await expect(dialog).toHaveAccessibleName('Rename project');
   await dialog.getByLabel('Project name').fill('Portal');
   await dialog.getByRole('button', { name: 'Save changes' }).click();
-  await expect(page.getByRole('heading', { name: 'Portal' })).toBeVisible();
+  await expect(page.getByText('Portal', { exact: true })).toBeVisible();
 
-  await page.getByRole('button', { name: 'Add folder', exact: true }).click();
+  await page.getByRole('button', { name: 'Add folder' }).click();
   dialog = page.getByRole('dialog');
   await dialog.getByLabel('Folder path').fill('/tmp/portal');
-  await dialog.getByRole('button', { name: 'Register folder' }).click();
+  await dialog.getByRole('button', { name: 'Open folder' }).click();
   await page.getByRole('button', { name: /portal \/tmp\/portal Git repository/ }).click();
   await page.getByRole('button', { name: 'Create worktree' }).click();
   await expect(page.getByLabel('Checkout to inspect')).toHaveValue('managed-checkout');
@@ -262,13 +268,10 @@ test('agents, releases, and integrations call the desktop bridge', async ({ page
   await createWorkspace(page, 'Studio North');
 
   await page.getByRole('button', { name: 'Open projects' }).click();
-  await page.getByRole('button', { name: 'New project' }).click();
+  await page.getByRole('button', { name: 'Add folder' }).click();
   let dialog = page.getByRole('dialog');
-  await dialog.getByLabel('Project name').fill('Customer portal');
-  await dialog.getByRole('button', { name: 'Create project' }).click();
-  dialog = page.getByRole('dialog');
   await dialog.getByLabel('Folder path').fill('/tmp/portal');
-  await dialog.getByRole('button', { name: 'Register folder' }).click();
+  await dialog.getByRole('button', { name: 'Open folder' }).click();
 
   await page.getByRole('button', { name: 'Agents', exact: true }).click();
   await expect(page.getByText('CLI ready', { exact: true }).first()).toBeVisible();

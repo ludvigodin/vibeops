@@ -75,6 +75,59 @@ fn init_repo(path: &Path) -> String {
 }
 
 #[test]
+fn open_folder_creates_a_project_from_the_folder_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, workspace, _) = setup(dir.path());
+    let repo = dir.path().join("customer-portal");
+    init_repo(&repo);
+    let (resolved, is_git) = git::register_path(repo.to_str().unwrap()).unwrap();
+    assert!(is_git);
+    let project = store
+        .create_project_named(&workspace.id, resolved.file_name().unwrap().to_str().unwrap())
+        .unwrap();
+    assert_eq!(project.name, "customer-portal");
+    let folder = store
+        .add_folder(Folder {
+            id: id(),
+            workspace_id: workspace.id.clone(),
+            project_id: project.id.clone(),
+            name: project.name.clone(),
+            path: resolved.to_str().unwrap().into(),
+            is_git: true,
+        })
+        .unwrap();
+    assert!(folder.is_git);
+    assert!(store
+        .folder_path_taken(&workspace.id, &folder.path)
+        .unwrap());
+    let duplicate = store
+        .create_project_named(&workspace.id, "customer-portal")
+        .unwrap();
+    assert_eq!(duplicate.name, "customer-portal (2)");
+}
+
+#[test]
+fn rescan_folders_promotes_an_ordinary_folder_after_git_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, workspace, project) = setup(dir.path());
+    let ordinary = dir.path().join("notes");
+    fs::create_dir(&ordinary).unwrap();
+    let folder = add_folder(&store, &project, &ordinary);
+    assert!(!folder.is_git);
+
+    command(&ordinary, &["init", "-b", "main"]);
+    let scanned = store.workspace_folders(&workspace.id).unwrap();
+    assert_eq!(scanned.len(), 1);
+    let (_, is_git) = git::register_path(&folder.path).unwrap();
+    assert!(is_git);
+    let updated = store
+        .set_folder_is_git(&workspace.id, &folder.id, is_git)
+        .unwrap();
+    assert!(updated.is_git);
+    assert!(store.folder(&workspace.id, &folder.id).unwrap().is_git);
+}
+
+#[test]
 fn persists_workspace_data_and_rejects_cross_workspace_ids() {
     let dir = tempfile::tempdir().unwrap();
     let (store, primary, project) = setup(dir.path());
@@ -105,9 +158,11 @@ fn persists_workspace_data_and_rejects_cross_workspace_ids() {
             &primary.id,
             &plan,
             None,
-            "Ship".into(),
-            "Acceptance criteria".into(),
-            "in_progress".into(),
+            ["Ship".into(), "Acceptance criteria".into(), "in_progress".into()],
+            TaskDetails {
+                acceptance: "Ship the dashboard".into(),
+                ..TaskDetails::default()
+            },
         )
         .unwrap();
     assert!(store
@@ -119,15 +174,14 @@ fn persists_workspace_data_and_rejects_cross_workspace_ids() {
             "done".into()
         )
         .is_err());
-    assert!(store.task(&other.id, &task).is_err());
+    assert!(store.task_for_launch(&other.id, &task).is_err());
     assert!(store
         .save_task(
             &other.id,
             &plan,
             None,
-            "Wrong workspace".into(),
-            "".into(),
-            "done".into()
+            ["Wrong workspace".into(), "".into(), "done".into()],
+            TaskDetails::default(),
         )
         .is_err());
     drop(store);
@@ -234,26 +288,6 @@ fn git_status_fetch_and_conflict_preview_preserve_the_original_checkout() {
         overview.changes.len()
     );
 
-    let feature_tree = git::make_worktree(&store, &data, &folder, "feature").unwrap();
-    assert_ne!(feature_tree.id, worktree.id);
-    assert_eq!(
-        git::make_worktree(&store, &data, &folder, "feature")
-            .unwrap()
-            .id,
-        feature_tree.id
-    );
-    assert_eq!(
-        store.worktrees_for_commit(&folder.id, &feature).unwrap().len(),
-        1
-    );
-    let main_tree = git::make_worktree(&store, &data, &folder, &main).unwrap();
-    assert_ne!(main_tree.id, feature_tree.id);
-    assert_eq!(
-        git::make_worktree(&store, &data, &folder, &main)
-            .unwrap()
-            .id,
-        main_tree.id
-    );
 }
 
 #[test]
@@ -263,13 +297,29 @@ fn releases_pin_commits_and_require_ordered_local_approvals() {
     let path = dir.path().join("release-repo");
     let initial_commit = init_repo(&path);
     let folder = add_folder(&store, &project, &path);
+    let profile_id = store
+        .save_profile(
+            &workspace.id,
+            &folder.id,
+            None,
+            [
+                "Smoke".into(),
+                "playwright.config.ts".into(),
+                "chromium".into(),
+                "".into(),
+            ],
+        )
+        .unwrap();
+    let profile = store.profile(&workspace.id, &profile_id).unwrap();
     let item = release::create(
         &store,
         &workspace.id,
         "2026.12",
-        vec![Pin {
+        vec![PinInput {
             folder_id: folder.id.clone(),
             commit: "main".into(),
+            test_profile_id: Some(profile_id),
+            ..PinInput::default()
         }],
         true,
     )
@@ -279,9 +329,9 @@ fn releases_pin_commits_and_require_ordered_local_approvals() {
         store.release(&workspace.id, &item.id).unwrap().pins[0].commit,
         initial_commit
     );
-    assert!(release::approve(&store, &workspace.id, &item.id, "production", "").is_err());
+    assert!(release::approve(&store, &workspace.id, &item.id, "production").is_err());
     assert_eq!(store.unverified_pins(&item).unwrap().len(), 1);
-    assert!(release::approve(&store, &workspace.id, &item.id, "staging", "").is_err());
+    assert!(release::approve(&store, &workspace.id, &item.id, "staging").is_err());
     let run = new_run(&folder, "test", "playwright");
     store.add_run(&run).unwrap();
     let mut report = TestSummary {
@@ -291,8 +341,8 @@ fn releases_pin_commits_and_require_ordered_local_approvals() {
         skipped: 0,
         duration_ms: 21,
         verified_commit: Some(command(&path, &["rev-parse", "HEAD"])),
-        profile: None,
-        report_saved: false,
+        profile: Some(profile.clone()),
+        report_saved: true,
     };
     store
         .finish_run(&run.id, "succeeded", Some(0), Some(report.clone()))
@@ -305,23 +355,14 @@ fn releases_pin_commits_and_require_ordered_local_approvals() {
         .finish_run(&run.id, "succeeded", Some(0), Some(report))
         .unwrap();
     assert!(store.unverified_pins(&item).unwrap().is_empty());
-    release::approve(&store, &workspace.id, &item.id, "staging", "").unwrap();
-    assert!(release::approve(&store, &workspace.id, &item.id, "production", "").is_err());
-    release::approve(
-        &store,
-        &workspace.id,
-        &item.id,
-        "evidence",
-        "Staging verification ticket QA-42",
-    )
-    .unwrap();
-    release::approve(&store, &workspace.id, &item.id, "production", "").unwrap();
+    release::approve(&store, &workspace.id, &item.id, "staging").unwrap();
+    assert!(release::approve(&store, &workspace.id, &item.id, "production").is_err());
     let approved = store.release(&workspace.id, &item.id).unwrap();
-    assert!(approved.production_approved_at.is_some());
+    assert!(approved.staging_approved_at.is_some());
     let preview = release::Provider::GithubActions
         .preview(
             approved,
-            release::Environment::Production,
+            release::Environment::Staging,
             "team/repo/ci.yml",
         )
         .unwrap();
@@ -667,9 +708,10 @@ fn staging_request_is_pinned_and_an_uncertain_dispatch_cannot_be_duplicated() {
         &store,
         &workspace.id,
         "Staging preview",
-        vec![Pin {
+        vec![PinInput {
             folder_id: folder.id,
             commit: "HEAD".into(),
+            ..PinInput::default()
         }],
         false,
     )

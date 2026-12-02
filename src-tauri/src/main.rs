@@ -43,6 +43,8 @@ fn main() {
             commands::create_project,
             commands::rename_project,
             commands::register_folder,
+            commands::open_folder,
+            commands::rescan_folders,
             commands::git_status,
             commands::git_diff,
             commands::git_fetch,

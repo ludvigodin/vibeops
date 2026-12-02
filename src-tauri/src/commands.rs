@@ -85,33 +85,95 @@ pub async fn register_folder(
     name: String,
 ) -> Result<Folder> {
     let store = state.store.clone();
+    blocking(move || register_folder_into(&store, workspace_id, project_id, path, name)).await
+}
+
+#[tauri::command]
+pub async fn open_folder(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    path: String,
+) -> Result<Folder> {
+    let store = state.store.clone();
     blocking(move || {
-        let (path, is_git) = git::register_path(&path)?;
-        let default_name = path
+        let (resolved, is_git) = git::register_path(&path)?;
+        let folder_name = resolved
             .file_name()
             .and_then(|part| part.to_str())
             .unwrap_or("Folder");
-        let name = required(
-            if name.trim().is_empty() {
-                default_name
-            } else {
-                &name
-            },
-            "Folder name",
-            150,
-        )?;
-        let path = path
+        let path = resolved
             .to_str()
             .ok_or("Folder path is not valid UTF-8.")?
-            .into();
+            .to_owned();
+        if store.folder_path_taken(&workspace_id, &path)? {
+            return Err("This folder is already registered in the workspace.".into());
+        }
+        let project = store.create_project_named(&workspace_id, folder_name)?;
         store.add_folder(Folder {
             id: id(),
             workspace_id,
-            project_id,
-            name,
+            project_id: project.id,
+            name: required(folder_name, "Folder name", 150)?,
             path,
             is_git,
         })
+    })
+    .await
+}
+
+fn register_folder_into(
+    store: &Store,
+    workspace_id: String,
+    project_id: String,
+    path: String,
+    name: String,
+) -> Result<Folder> {
+    let (path, is_git) = git::register_path(&path)?;
+    let default_name = path
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or("Folder");
+    let name = required(
+        if name.trim().is_empty() {
+            default_name
+        } else {
+            &name
+        },
+        "Folder name",
+        150,
+    )?;
+    let path = path
+        .to_str()
+        .ok_or("Folder path is not valid UTF-8.")?
+        .into();
+    store.add_folder(Folder {
+        id: id(),
+        workspace_id,
+        project_id,
+        name,
+        path,
+        is_git,
+    })
+}
+
+#[tauri::command]
+pub async fn rescan_folders(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> Result<Vec<Folder>> {
+    let store = state.store.clone();
+    blocking(move || {
+        let folders = store.workspace_folders(&workspace_id)?;
+        let mut updated = Vec::with_capacity(folders.len());
+        for folder in folders {
+            let (_, is_git) = git::register_path(&folder.path)?;
+            updated.push(if is_git == folder.is_git {
+                folder
+            } else {
+                store.set_folder_is_git(&workspace_id, &folder.id, is_git)?
+            });
+        }
+        Ok(updated)
     })
     .await
 }

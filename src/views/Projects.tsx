@@ -8,50 +8,49 @@ export function Projects({ workspaceId, projects, folders, worktrees, checkout, 
   workspaceId: string; projects: Project[]; folders: Folder[]; worktrees: Worktree[];
   checkout?: { folderId: string; worktreeId: string }; refresh: () => Promise<void>;
 }) {
-  const [dialog, setDialog] = useState<'project' | { kind: 'folder' | 'rename'; project: Project }>();
+  const [dialog, setDialog] = useState<'open' | { kind: 'rename'; project: Project }>();
   const [mergeCenter, setMergeCenter] = useState(false);
   const [selected, setSelected] = useState(() => folders.find(folder => folder.id === checkout?.folderId));
+  const action = useAction();
   if (selected) return <Repository key={selected.id} folder={selected}
     worktrees={worktrees.filter(tree => tree.folderId === selected.id)} initialWorktreeId={checkout?.folderId === selected.id ? checkout.worktreeId : undefined} back={() => setSelected(undefined)} refresh={refresh} />;
   const repositories = folders.filter(folder => folder.isGit);
   if (mergeCenter) return <MergeCenter workspaceId={workspaceId} folders={repositories} back={() => setMergeCenter(false)} />;
 
   return <>
-    <Header title="Projects" description="Connect existing repositories and folders to this workspace."
-      actions={<><button type="button" className="button secondary" disabled={!repositories.length} onClick={() => setMergeCenter(true)}><GitMerge size={17} />Merge center</button>
-        <button type="button" className="button primary" onClick={() => setDialog('project')}><Plus size={17} />New project</button></>} />
-    {!projects.length
-      ? <section className="panel"><Empty icon={FolderOpen} title="Add your first project" description="A project can contain multiple Git repositories and ordinary folders."
-        action={<button type="button" className="button secondary" onClick={() => setDialog('project')}><Plus size={16} />Create project</button>} /></section>
-      : <div className="stack">{projects.map(project => {
-        const entries = folders.filter(folder => folder.projectId === project.id);
-        return <section className="panel" key={project.id}>
-          <div className="panel-heading"><h2><FolderOpen size={18} />{project.name}</h2>
-            <div className="actions">
-              <button type="button" className="button secondary small-button" onClick={() => setDialog({ kind: 'rename', project })}>
-                <Pencil size={15} />Rename project
-              </button>
-              <button type="button" className="button secondary small-button" onClick={() => setDialog({ kind: 'folder', project })}>
-                <Plus size={16} />Add folder
-              </button>
-            </div>
-          </div>
-          {!entries.length ? <p className="row-note">No folders registered.</p> : entries.map(folder => {
-            const contents = <><span className={`tile small ${folder.isGit ? 'violet' : 'blue'}`}>{folder.isGit ? <FolderGit2 size={17} /> : <FolderOpen size={17} />}</span>
-              <span className="row-label"><strong>{folder.name}</strong><small className="mono path">{folder.path}</small></span>
-              <span className="tag">{folder.isGit ? 'Git repository' : 'Folder'}</span>{folder.isGit && <ChevronRight size={16} />}</>;
-            return folder.isGit
-              ? <button type="button" className="list-row row-button" key={folder.id} onClick={() => setSelected(folder)}>{contents}</button>
-              : <div className="list-row" key={folder.id}>{contents}</div>;
-          })}
-        </section>;
-      })}</div>}
-    {dialog === 'project' && <ProjectForm workspaceId={workspaceId} close={() => setDialog(undefined)}
-      saved={async project => { await refresh(); setDialog({ kind: 'folder', project }); }} />}
-    {dialog && dialog !== 'project' && dialog.kind === 'rename' && <ProjectForm
-      key={dialog.project.id} workspaceId={workspaceId} project={dialog.project} close={() => setDialog(undefined)}
+    <Header title="Projects" description="Select a local folder. Its name becomes the project, and Git metadata is read from disk."
+      actions={<><button type="button" className="button secondary" disabled={!folders.length || action.busy}
+        onClick={() => void action.run(async () => { await api.rescanFolders(workspaceId); await refresh(); })}>
+        <RefreshCw size={17} />Rescan</button>
+        <button type="button" className="button secondary" disabled={!repositories.length} onClick={() => setMergeCenter(true)}><GitMerge size={17} />Merge center</button>
+        <button type="button" className="button primary" onClick={() => setDialog('open')}><Plus size={17} />Add folder</button></>} />
+    <ErrorBox message={action.error} />
+    {!folders.length
+      ? <section className="panel"><Empty icon={FolderOpen} title="Add your first folder" description="Choose a repository or ordinary folder on disk. VibeOps uses the folder name as the project."
+        action={<button type="button" className="button secondary" onClick={() => setDialog('open')}><Plus size={16} />Select folder</button>} /></section>
+      : <section className="panel">
+        <div className="panel-heading"><h2><FolderOpen size={18} />Folders</h2></div>
+        {folders.map(folder => {
+          const project = projects.find(item => item.id === folder.projectId);
+          const contents = <>
+            <span className={`tile small ${folder.isGit ? 'violet' : 'blue'}`}>{folder.isGit ? <FolderGit2 size={17} /> : <FolderOpen size={17} />}</span>
+            <span className="row-label"><strong>{project?.name ?? folder.name}</strong><small className="mono path">{folder.path}</small></span>
+            <span className="tag">{folder.isGit ? 'Git repository' : 'Folder'}</span>
+            {project && <button type="button" className="icon-button" aria-label="Rename project" onClick={event => {
+              event.stopPropagation();
+              setDialog({ kind: 'rename', project });
+            }}><Pencil size={15} /></button>}
+            {folder.isGit && <ChevronRight size={16} />}
+          </>;
+          return folder.isGit
+            ? <button type="button" className="list-row row-button" key={folder.id} onClick={() => setSelected(folder)}>{contents}</button>
+            : <div className="list-row" key={folder.id}>{contents}</div>;
+        })}
+      </section>}
+    {dialog === 'open' && <OpenFolderForm workspaceId={workspaceId} close={() => setDialog(undefined)}
       saved={async () => { await refresh(); setDialog(undefined); }} />}
-    {dialog && dialog !== 'project' && dialog.kind === 'folder' && <FolderForm project={dialog.project} close={() => setDialog(undefined)}
+    {dialog && dialog !== 'open' && dialog.kind === 'rename' && <ProjectForm
+      key={dialog.project.id} workspaceId={workspaceId} project={dialog.project} close={() => setDialog(undefined)}
       saved={async () => { await refresh(); setDialog(undefined); }} />}
   </>;
 }
@@ -105,23 +104,18 @@ function MergeCenter({ workspaceId, folders, back }: { workspaceId: string; fold
 }
 
 function ProjectForm({ workspaceId, project, close, saved }: {
-  workspaceId: string; project?: Project; close: () => void; saved: (project: Project) => Promise<void>;
+  workspaceId: string; project: Project; close: () => void; saved: (project: Project) => Promise<void>;
 }) {
-  const [name, setName] = useState(project?.name ?? '');
+  const [name, setName] = useState(project.name);
   const action = useAction();
-  const editing = !!project;
-  return <Modal title={editing ? 'Rename project' : 'New project'} submit={editing ? 'Save changes' : 'Create project'}
-    onClose={close} busy={action.busy} error={action.error}
-    onSubmit={() => void action.run(async () => saved(editing
-      ? await api.renameProject(workspaceId, project.id, name)
-      : await api.project(workspaceId, name)))}>
+  return <Modal title="Rename project" submit="Save changes" onClose={close} busy={action.busy} error={action.error}
+    onSubmit={() => void action.run(async () => saved(await api.renameProject(workspaceId, project.id, name)))}>
     <Field label="Project name"><input required value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Customer portal" maxLength={100} /></Field>
   </Modal>;
 }
 
-function FolderForm({ project, close, saved }: { project: Project; close: () => void; saved: () => Promise<void> }) {
+function OpenFolderForm({ workspaceId, close, saved }: { workspaceId: string; close: () => void; saved: () => Promise<void> }) {
   const [path, setPath] = useState('');
-  const [name, setName] = useState('');
   const [pickerError, setPickerError] = useState('');
   const action = useAction();
   async function pick() {
@@ -131,15 +125,14 @@ function FolderForm({ project, close, saved }: { project: Project; close: () => 
       if (result) setPath(result);
     } catch (cause) { setPickerError(String(cause)); }
   }
-  return <Modal title={`Add folder to ${project.name}`} submit="Register folder" onClose={close} busy={action.busy}
+  return <Modal title="Add folder" submit="Open folder" onClose={close} busy={action.busy}
     error={action.error || pickerError} onSubmit={() => void action.run(async () => {
-      await api.folder(project.workspaceId, project.id, path, name); await saved();
+      await api.openFolder(workspaceId, path); await saved();
     })}>
-    <Field label="Folder path" hint="Use an absolute path. Git repositories are detected at their root."
+    <Field label="Folder path" hint="Select a repository root or ordinary folder. Its name becomes the project."
       action={<button type="button" className="button secondary" onClick={() => void pick()}><FolderOpen size={16} />Browse</button>}>
       <input required value={path} onChange={event => setPath(event.target.value)} placeholder="/Users/you/projects/repo" />
     </Field>
-    <Field label="Display name (optional)"><input value={name} onChange={event => setName(event.target.value)} maxLength={150} /></Field>
   </Modal>;
 }
 

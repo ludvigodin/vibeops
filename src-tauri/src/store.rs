@@ -476,6 +476,45 @@ impl Store {
         })
     }
 
+    pub fn create_project_named(&self, workspace_id: &str, preferred: &str) -> Result<Project> {
+        self.workspace(workspace_id)?;
+        let preferred = required(preferred, "Project name", 100)?;
+        self.with(|db| {
+            for index in 0..1_000 {
+                let name = if index == 0 {
+                    preferred.clone()
+                } else {
+                    let suffix = format!(" ({})", index + 1);
+                    if preferred.len() + suffix.len() <= 100 {
+                        format!("{preferred}{suffix}")
+                    } else {
+                        let keep = 100usize.saturating_sub(suffix.len()).max(1);
+                        let mut end = keep.min(preferred.len());
+                        while end > 0 && !preferred.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        format!("{}{suffix}", &preferred[..end.max(1.min(preferred.len()))])
+                    }
+                };
+                let item = Project {
+                    id: id(),
+                    workspace_id: workspace_id.into(),
+                    name,
+                };
+                let changed = db
+                    .execute(
+                        "INSERT INTO projects VALUES (?,?,?) ON CONFLICT(workspace_id,name) DO NOTHING",
+                        params![item.id, item.workspace_id, item.name],
+                    )
+                    .map_err(error)?;
+                if changed == 1 {
+                    return Ok(item);
+                }
+            }
+            Err("Could not allocate a unique project name in this workspace.".into())
+        })
+    }
+
     pub fn rename_project(
         &self,
         workspace_id: String,
@@ -528,6 +567,55 @@ impl Store {
         self.with(|db| db.query_row("SELECT id,workspace_id,project_id,name,path,is_git FROM folders WHERE id=? AND workspace_id=?",
             params![folder_id, workspace_id], folder).optional().map_err(error)?
             .ok_or_else(|| "Folder does not belong to this workspace.".into()))
+    }
+
+    pub fn workspace_folders(&self, workspace_id: &str) -> Result<Vec<Folder>> {
+        self.workspace(workspace_id)?;
+        self.with(|db| {
+            rows(
+                db,
+                "SELECT id,workspace_id,project_id,name,path,is_git FROM folders
+                 WHERE workspace_id=? ORDER BY lower(name),id",
+                params![workspace_id],
+                folder,
+            )
+        })
+    }
+
+    pub fn set_folder_is_git(
+        &self,
+        workspace_id: &str,
+        folder_id: &str,
+        is_git: bool,
+    ) -> Result<Folder> {
+        self.with(|db| {
+            let changed = db
+                .execute(
+                    "UPDATE folders SET is_git=? WHERE id=? AND workspace_id=?",
+                    params![is_git, folder_id, workspace_id],
+                )
+                .map_err(error)?;
+            if changed == 0 {
+                return Err("Folder does not belong to this workspace.".into());
+            }
+            db.query_row(
+                "SELECT id,workspace_id,project_id,name,path,is_git FROM folders WHERE id=? AND workspace_id=?",
+                params![folder_id, workspace_id],
+                folder,
+            )
+            .map_err(error)
+        })
+    }
+
+    pub fn folder_path_taken(&self, workspace_id: &str, path: &str) -> Result<bool> {
+        self.with(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE workspace_id=? AND path=?)",
+                params![workspace_id, path],
+                |row| row.get(0),
+            )
+            .map_err(error)
+        })
     }
 
     pub fn save_plan(

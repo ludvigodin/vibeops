@@ -9,14 +9,34 @@ description = "Create a workspace."
 commands.allow = ["create_workspace"]
 
 [[permission]]
+identifier = "allow-rename-workspace"
+description = "Rename a workspace."
+commands.allow = ["rename_workspace"]
+
+[[permission]]
 identifier = "allow-create-project"
 description = "Create a project inside a workspace."
 commands.allow = ["create_project"]
 
 [[permission]]
+identifier = "allow-rename-project"
+description = "Rename a project."
+commands.allow = ["rename_project"]
+
+[[permission]]
 identifier = "allow-register-folder"
 description = "Register a local folder or Git repository."
 commands.allow = ["register_folder"]
+
+[[permission]]
+identifier = "allow-open-folder"
+description = "Open a local folder as a project in a workspace."
+commands.allow = ["open_folder"]
+
+[[permission]]
+identifier = "allow-rescan-folders"
+description = "Re-detect whether registered folders are Git repositories."
+commands.allow = ["rescan_folders"]
 
 [[permission]]
 identifier = "allow-git-status"

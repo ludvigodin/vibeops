@@ -219,8 +219,8 @@ function App() {
           <div className="breadcrumbs"><Layers3 size={16} /> <span>{workspace?.name ?? 'All workspaces'}</span>
             <ChevronRight size={14} /> <strong>{pages.find(item => item.id === page)?.name}</strong></div>
           {data && workspace && <div className="actions topbar-action">
-            <button type="button" className="button secondary small-button" onClick={renameWorkspace}>
-              <Pencil size={15} />Rename workspace
+            <button type="button" className="icon-button" aria-label="Rename workspace" onClick={renameWorkspace}>
+              <Pencil size={15} />
             </button>
             <button type="button" className="button secondary small-button" onClick={newWorkspace}>
               <Plus size={15} />New workspace

@@ -1,0 +1,21 @@
+---
+description: Required checklist when adding or renaming a Tauri IPC command
+globs: src-tauri/**/*.{rs,toml,json}
+alwaysApply: false
+---
+
+# Tauri command checklist
+
+Tauri 2 denies any command that is not explicitly allowed. Registering it in Rust is not enough.
+
+When you add, rename, or expose a `#[tauri::command]`:
+
+1. Implement it in `src-tauri/src/commands.rs` (or the owning module).
+2. Register it in `src-tauri/src/main.rs` `invoke_handler`.
+3. Add `[[permission]]` in `src-tauri/permissions/commands.toml` (`allow-<kebab-name>`, `commands.allow = ["snake_name"]`).
+4. Add that permission id to `src-tauri/capabilities/main.json`.
+5. Add the frontend `api.ts` wrapper (and any UI/tests/mocks).
+
+Do not consider the command done until steps 3 and 4 are done. Skipping them produces `not allowed` / `Command not found` at runtime.
+
+If you touch one of these files for a new command, update the others in the same change.

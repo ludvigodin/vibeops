@@ -51,7 +51,7 @@ export function Dashboard({ data, workspace, openWorkspace, navigate, newWorkspa
     <Header title={workspace ? workspace.name : 'Operations overview'}
       description={workspace ? 'Projects, agent sessions, and release activity for this workspace.' : 'Track repositories, plans, and agent activity across every workspace.'}
       actions={<>
-        {workspace && <button type="button" className="button secondary" onClick={renameWorkspace}><Pencil size={15} />Rename workspace</button>}
+        {workspace && <button type="button" className="icon-button" aria-label="Rename workspace" onClick={renameWorkspace}><Pencil size={16} /></button>}
         <button type="button" className="button primary" onClick={workspace ? () => navigate('projects') : newWorkspace}>
           {workspace ? <FolderOpen size={16} /> : <Plus size={18} />}{workspace ? 'Open projects' : 'New workspace'}
         </button>
@@ -67,12 +67,15 @@ export function Dashboard({ data, workspace, openWorkspace, navigate, newWorkspa
         <div className="panel-heading"><h2><Layers3 size={17} />{workspace ? 'Projects' : 'Your workspaces'}</h2>
           {workspace && projects.length > 0 && <ArrowLink onClick={() => navigate('projects')}>View all</ArrowLink>}
         </div>
-        {workspace ? projects.length === 0
-          ? <Empty icon={FolderOpen} title="No projects yet" description="Create a project to register repositories and folders." action={<ArrowLink onClick={() => navigate('projects')}>Go to projects</ArrowLink>} />
-          : projects.slice(0, 6).map(project => <button type="button" key={project.id} className="list-row row-button" onClick={() => navigate('projects')}>
-            <span className="tile small blue"><FolderOpen size={17} /></span>
-            <span className="row-label"><strong>{project.name}</strong><small>{count(folders.filter(folder => folder.projectId === project.id).length, 'folder')}</small></span><ChevronRight size={16} />
-          </button>)
+        {workspace ? folders.length === 0
+          ? <Empty icon={FolderOpen} title="No folders yet" description="Select a local folder. Its name becomes the project and Git metadata is read from disk." action={<ArrowLink onClick={() => navigate('projects')}>Go to projects</ArrowLink>} />
+          : folders.slice(0, 6).map(folder => {
+            const project = projects.find(item => item.id === folder.projectId);
+            return <button type="button" key={folder.id} className="list-row row-button" onClick={() => navigate('projects')}>
+              <span className={`tile small ${folder.isGit ? 'violet' : 'blue'}`}>{folder.isGit ? <FolderGit2 size={17} /> : <FolderOpen size={17} />}</span>
+              <span className="row-label"><strong>{project?.name ?? folder.name}</strong><small className="mono path">{folder.path}</small></span><ChevronRight size={16} />
+            </button>;
+          })
           : data.workspaces.map(item => <button type="button" key={item.id} className="list-row row-button" onClick={() => openWorkspace(item.id)}>
               <span className="workspace-avatar">{item.name.slice(0, 1).toUpperCase()}</span>
               <span className="row-label"><strong>{item.name}</strong><small>{item.kind} · {count(projects.filter(project => project.workspaceId === item.id).length, 'project')}</small></span>

@@ -73,11 +73,12 @@ export const api = {
   workspace: (name: string, kind: string) => invoke<Workspace>('create_workspace', { name, kind }),
   renameWorkspace: (workspaceId: string, name: string, kind: string) =>
     invoke<Workspace>('rename_workspace', { workspaceId, name, kind }),
-  project: (workspaceId: string, name: string) => invoke<Project>('create_project', { workspaceId, name }),
   renameProject: (workspaceId: string, projectId: string, name: string) =>
     invoke<Project>('rename_project', { workspaceId, projectId, name }),
-  folder: (workspaceId: string, projectId: string, path: string, name: string) =>
-    invoke<Folder>('register_folder', { workspaceId, projectId, path, name }),
+  openFolder: (workspaceId: string, path: string) =>
+    invoke<Folder>('open_folder', { workspaceId, path }),
+  rescanFolders: (workspaceId: string) =>
+    invoke<Folder[]>('rescan_folders', { workspaceId }),
   gitStatus: (workspaceId: string, folderId: string, worktreeId: string | null = null) =>
     invoke<GitStatus>('git_status', { workspaceId, folderId, worktreeId }),
   gitDiff: (workspaceId: string, folderId: string, input: { mode: DiffMode; base: string; incoming: string; worktreeId: string | null }) =>
